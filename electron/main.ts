@@ -1,0 +1,306 @@
+import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import fs from 'fs';
+import path from 'path';
+import {
+  chatWithLocalLlm,
+  listOllamaModels,
+  type AgentChatMessage,
+  type AgentProviderConfig,
+} from './agentBridge';
+import {
+  discoverAD5XPrinters,
+  getAD5XDetail,
+  queryTcp8899,
+  sendAD5XControl,
+  uploadAndPrintAD5X,
+  type AD5XConnectionConfig,
+  type AD5XMaterialMapping,
+} from './flashforgeApi';
+import {
+  getMoonrakerDetail,
+  sendMoonrakerGcode,
+  uploadMoonrakerFile,
+} from './moonrakerApi';
+import { detectOrcaCli } from './orcaEngine';
+
+let mainWindow: BrowserWindow | null = null;
+
+function getStoreDir(): string {
+  const dir = path.join(app.getPath('userData'), 'ad5x-bamborca-data');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+function createWindow(): void {
+  mainWindow = new BrowserWindow({
+    width: 1520,
+    height: 940,
+    minWidth: 1120,
+    minHeight: 720,
+    backgroundColor: '#16181c',
+    frame: false,
+    titleBarStyle: 'hidden',
+    show: false,
+    title: 'FF-AD5X BambOrca Slicer',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  mainWindow.once('ready-to-show', () => {
+    mainWindow?.show();
+  });
+
+  const devUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devUrl) {
+    void mainWindow.loadURL(devUrl);
+  } else {
+    void mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+  }
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+function registerIpcHandlers(): void {
+  ipcMain.handle('window:minimize', () => {
+    mainWindow?.minimize();
+  });
+
+  ipcMain.handle('window:maximize-toggle', () => {
+    if (!mainWindow) return false;
+    if (mainWindow.isMaximized()) {
+      mainWindow.unmaximize();
+      return false;
+    }
+    mainWindow.maximize();
+    return true;
+  });
+
+  ipcMain.handle('window:close', () => {
+    mainWindow?.close();
+  });
+
+  ipcMain.handle('dialog:open-model', async () => {
+    if (!mainWindow) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Importar Modelo 3D para Flashforge AD5X',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Modelos 3D (STL, OBJ, 3MF)', extensions: ['stl', 'obj', '3mf'] },
+        { name: 'Todos os arquivos', extensions: ['*'] },
+      ],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    const filePath = result.filePaths[0];
+    const buf = fs.readFileSync(filePath);
+    return {
+      name: path.basename(filePath),
+      buffer: new Uint8Array(buf),
+    };
+  });
+
+  ipcMain.handle(
+    'dialog:save-file',
+    async (
+      _event,
+      options: {
+        defaultPath: string;
+        filters: Array<{ name: string; extensions: string[] }>;
+        data: Uint8Array | string;
+      }
+    ) => {
+      if (!mainWindow) return { saved: false };
+      const result = await dialog.showSaveDialog(mainWindow, {
+        title: 'Exportar arquivo para Flashforge AD5X',
+        defaultPath: options.defaultPath,
+        filters: options.filters,
+      });
+      if (result.canceled || !result.filePath) {
+        return { saved: false };
+      }
+      if (typeof options.data === 'string') {
+        fs.writeFileSync(result.filePath, options.data, 'utf-8');
+      } else {
+        fs.writeFileSync(result.filePath, Buffer.from(options.data));
+      }
+      return { saved: true, filePath: result.filePath };
+    }
+  );
+
+  ipcMain.handle('dialog:pick-executable', async () => {
+    if (!mainWindow) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: 'Selecionar Executável OrcaSlicer / Orca-Flashforge',
+      properties: ['openFile'],
+      filters:
+        process.platform === 'win32'
+          ? [{ name: 'Executável Windows', extensions: ['exe'] }]
+          : [{ name: 'Todos os arquivos', extensions: ['*'] }],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    return result.filePaths[0];
+  });
+
+  ipcMain.handle('store:save', (_event, key: string, value: unknown) => {
+    const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const target = path.join(getStoreDir(), `${safeKey}.json`);
+    fs.writeFileSync(target, JSON.stringify(value, null, 2), 'utf-8');
+    return true;
+  });
+
+  ipcMain.handle('store:load', (_event, key: string) => {
+    const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const target = path.join(getStoreDir(), `${safeKey}.json`);
+    if (!fs.existsSync(target)) return null;
+    try {
+      return JSON.parse(fs.readFileSync(target, 'utf-8'));
+    } catch {
+      return null;
+    }
+  });
+
+  ipcMain.handle('ad5x:discover', () => discoverAD5XPrinters());
+
+  ipcMain.handle('ad5x:detail', async (_event, config: AD5XConnectionConfig) => {
+    try {
+      const data = await getAD5XDetail(config);
+      return { ok: true, data };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle(
+    'ad5x:control',
+    async (_event, config: AD5XConnectionConfig, command: 'pause' | 'resume' | 'cancel' | 'led_on' | 'led_off') => {
+      try {
+        return await sendAD5XControl(config, command);
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'ad5x:upload-print',
+    async (
+      _event,
+      payload: {
+        config: AD5XConnectionConfig;
+        fileName: string;
+        fileBytes: Uint8Array;
+        printNow: boolean;
+        levelingBeforePrint: boolean;
+        flowCalibration: boolean;
+        useMatlStation: boolean;
+        gcodeToolCnt: number;
+        materialMappings: AD5XMaterialMapping[];
+      }
+    ) => {
+      try {
+        return await uploadAndPrintAD5X({
+          ...payload,
+          fileBuffer: Buffer.from(payload.fileBytes),
+        });
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    }
+  );
+
+  ipcMain.handle('ad5x:ping-tcp', async (_event, ip: string) => {
+    try {
+      const output = await queryTcp8899(ip);
+      return { ok: true, output };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('moonraker:detail', async (_event, ip: string, port = 7125) => {
+    try {
+      const data = await getMoonrakerDetail(ip, port);
+      return { ok: true, data };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('moonraker:gcode', async (_event, ip: string, script: string, port = 7125) => {
+    try {
+      return await sendMoonrakerGcode(ip, script, port);
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle(
+    'moonraker:upload',
+    async (
+      _event,
+      payload: {
+        ip: string;
+        port?: number;
+        fileName: string;
+        fileBytes: Uint8Array;
+        printNow: boolean;
+      }
+    ) => {
+      try {
+        return await uploadMoonrakerFile(
+          payload.ip,
+          payload.fileName,
+          Buffer.from(payload.fileBytes),
+          payload.printNow,
+          payload.port ?? 7125
+        );
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    }
+  );
+
+  ipcMain.handle('orca:detect', (_event, customPath?: string) => detectOrcaCli(customPath));
+  ipcMain.handle('agent:ollama-models', (_event, baseUrl?: string) => listOllamaModels(baseUrl));
+  ipcMain.handle(
+    'agent:chat',
+    (_event, config: AgentProviderConfig, messages: AgentChatMessage[]) =>
+      chatWithLocalLlm(config, messages)
+  );
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(() => {
+    registerIpcHandlers();
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+}

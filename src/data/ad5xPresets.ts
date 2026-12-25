@@ -1,0 +1,578 @@
+import type {
+  BuildPlateType,
+  FilamentMaterial,
+  FirmwareMode,
+  FlushSettings,
+  IfsSlot,
+  NozzleSize,
+  ProcessSettings,
+  SliceWarning,
+} from '../types/slicer';
+
+export const AD5X_SPECS = {
+  model: 'Flashforge AD5X',
+  kinematics: 'CoreXY',
+  bedX: 220,
+  bedY: 220,
+  bedZ: 220,
+  maxNozzleTemp: 300,
+  maxBedTemp: 110,
+  maxTravelSpeed: 600,
+  maxPrintSpeed: 300,
+  maxAcceleration: 20000,
+  ifsChannels: 4,
+  hasAuxPartFan: false,
+  stockSwapTimeSec: 66,
+  quickswapTimeSec: 38,
+  defaultStockFlushPerSwapMm3: 480,
+};
+
+export const MATERIAL_PRESETS: Record<
+  FilamentMaterial,
+  Omit<IfsSlot, 'slotId' | 'toolIndex' | 'enabled' | 'name' | 'colorHex'>
+> = {
+  PLA: {
+    material: 'PLA',
+    nozzleTemp: 215,
+    firstLayerNozzleTemp: 220,
+    bedTemp: 55,
+    flowRatio: 0.98,
+    pressureAdvance: 0.036,
+    maxVolumetricSpeed: 21,
+    retractionLength: 0.8,
+    retractionSpeed: 40,
+    coolingPercent: 100,
+    densityGcm3: 1.24,
+    costPerKgBRL: 115,
+  },
+  'HS-PLA': {
+    material: 'HS-PLA',
+    nozzleTemp: 220,
+    firstLayerNozzleTemp: 225,
+    bedTemp: 55,
+    flowRatio: 0.98,
+    pressureAdvance: 0.032,
+    maxVolumetricSpeed: 26,
+    retractionLength: 0.7,
+    retractionSpeed: 45,
+    coolingPercent: 100,
+    densityGcm3: 1.24,
+    costPerKgBRL: 135,
+  },
+  'PLA-Silk': {
+    material: 'PLA-Silk',
+    nozzleTemp: 220,
+    firstLayerNozzleTemp: 225,
+    bedTemp: 60,
+    flowRatio: 0.97,
+    pressureAdvance: 0.04,
+    maxVolumetricSpeed: 15,
+    retractionLength: 0.8,
+    retractionSpeed: 35,
+    coolingPercent: 100,
+    densityGcm3: 1.24,
+    costPerKgBRL: 145,
+  },
+  'PLA-CF': {
+    material: 'PLA-CF',
+    nozzleTemp: 225,
+    firstLayerNozzleTemp: 230,
+    bedTemp: 60,
+    flowRatio: 0.96,
+    pressureAdvance: 0.028,
+    maxVolumetricSpeed: 18,
+    retractionLength: 0.8,
+    retractionSpeed: 40,
+    coolingPercent: 100,
+    densityGcm3: 1.29,
+    costPerKgBRL: 195,
+  },
+  PETG: {
+    material: 'PETG',
+    nozzleTemp: 245,
+    firstLayerNozzleTemp: 250,
+    bedTemp: 75,
+    flowRatio: 0.95,
+    pressureAdvance: 0.048,
+    maxVolumetricSpeed: 16,
+    retractionLength: 1.0,
+    retractionSpeed: 35,
+    coolingPercent: 50,
+    densityGcm3: 1.27,
+    costPerKgBRL: 125,
+  },
+  'TPU-64D': {
+    material: 'TPU-64D',
+    nozzleTemp: 230,
+    firstLayerNozzleTemp: 235,
+    bedTemp: 50,
+    flowRatio: 1.0,
+    pressureAdvance: 0.06,
+    maxVolumetricSpeed: 8,
+    retractionLength: 0.4,
+    retractionSpeed: 25,
+    coolingPercent: 80,
+    densityGcm3: 1.21,
+    costPerKgBRL: 180,
+  },
+  ABS: {
+    material: 'ABS',
+    nozzleTemp: 265,
+    firstLayerNozzleTemp: 270,
+    bedTemp: 100,
+    flowRatio: 0.94,
+    pressureAdvance: 0.038,
+    maxVolumetricSpeed: 20,
+    retractionLength: 0.8,
+    retractionSpeed: 40,
+    coolingPercent: 20,
+    densityGcm3: 1.04,
+    costPerKgBRL: 130,
+  },
+  ASA: {
+    material: 'ASA',
+    nozzleTemp: 270,
+    firstLayerNozzleTemp: 275,
+    bedTemp: 100,
+    flowRatio: 0.94,
+    pressureAdvance: 0.036,
+    maxVolumetricSpeed: 20,
+    retractionLength: 0.8,
+    retractionSpeed: 40,
+    coolingPercent: 20,
+    densityGcm3: 1.07,
+    costPerKgBRL: 165,
+  },
+};
+
+export const DEFAULT_IFS_SLOTS: IfsSlot[] = [
+  {
+    slotId: 1,
+    toolIndex: 0,
+    enabled: true,
+    name: 'HS-PLA Verde Bambu',
+    colorHex: '#00b36b',
+    ...MATERIAL_PRESETS['HS-PLA'],
+  },
+  {
+    slotId: 2,
+    toolIndex: 1,
+    enabled: true,
+    name: 'HS-PLA Branco Neve',
+    colorHex: '#f1f5f9',
+    ...MATERIAL_PRESETS['HS-PLA'],
+  },
+  {
+    slotId: 3,
+    toolIndex: 2,
+    enabled: true,
+    name: 'PLA Preto Fosco',
+    colorHex: '#1f2329',
+    ...MATERIAL_PRESETS.PLA,
+  },
+  {
+    slotId: 4,
+    toolIndex: 3,
+    enabled: true,
+    name: 'PLA Laranja Flash',
+    colorHex: '#f97316',
+    ...MATERIAL_PRESETS.PLA,
+  },
+];
+
+export function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+  const num = parseInt(full || '808080', 16);
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+export function relativeLuminance(hex: string): number {
+  const [r, g, b] = hexToRgb(hex).map((v) => v / 255);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/**
+ * Computes an authentic Bambu/Orca perceptual color transition flush matrix (mm³).
+ * Dark -> Light transitions (e.g. Black -> White) require much more flushing than Light -> Dark.
+ */
+export function computeAutoFlushMatrix(slots: IfsSlot[], firmwareMode: FirmwareMode): number[][] {
+  const retractBonus = firmwareMode === 'zmod_quickswap' ? 0.62 : 0.88;
+  return slots.map((fromSlot, i) =>
+    slots.map((toSlot, j) => {
+      if (i === j) return 0;
+      const lumFrom = relativeLuminance(fromSlot.colorHex);
+      const lumTo = relativeLuminance(toSlot.colorHex);
+      const [r1, g1, b1] = hexToRgb(fromSlot.colorHex);
+      const [r2, g2, b2] = hexToRgb(toSlot.colorHex);
+      const colorDist = Math.sqrt((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2) / 441.67;
+
+      let baseMm3 = 160 + colorDist * 220;
+      if (lumTo > lumFrom) {
+        // Dark -> Light transition bleeds heavily (especially into white/yellow)
+        baseMm3 += (lumTo - lumFrom) * 340;
+      } else {
+        // Light -> Dark covers quickly
+        baseMm3 -= (lumFrom - lumTo) * 90;
+      }
+
+      const adjusted = Math.round((Math.max(85, Math.min(620, baseMm3)) * retractBonus) / 5) * 5;
+      return adjusted;
+    })
+  );
+}
+
+export function createDefaultFlushSettings(slots: IfsSlot[], firmwareMode: FirmwareMode): FlushSettings {
+  return {
+    matrix: computeAutoFlushMatrix(slots, firmwareMode),
+    multiplier: firmwareMode === 'zmod_quickswap' ? 0.65 : 0.8,
+    flushIntoInfill: true,
+    flushIntoSupport: true,
+    flushIntoObject: false,
+    retractBeforeCutMm: firmwareMode === 'zmod_quickswap' ? 16 : 0,
+    earlyNozzlePark: true,
+    enablePrimeTower: true,
+    primeTowerWidth: 32,
+    primeTowerVolume: 35,
+    primeTowerX: 185,
+    primeTowerY: 185,
+    quickswapParallel: firmwareMode === 'zmod_quickswap',
+    ifsFeedSpeedMmMin: firmwareMode === 'zmod_quickswap' ? 2600 : 1200,
+  };
+}
+
+export const PROCESS_PRESETS: Record<string, ProcessSettings> = {
+  '0.20mm Padrão AD5X (Equilibrado)': {
+    presetName: '0.20mm Padrão AD5X (Equilibrado)',
+    layerHeight: 0.2,
+    firstLayerHeight: 0.24,
+    lineWidth: 0.42,
+    wallLoops: 3,
+    topShellLayers: 4,
+    bottomShellLayers: 3,
+    sparseInfillDensity: 15,
+    sparseInfillPattern: 'gyroid',
+    outerWallSpeed: 160,
+    innerWallSpeed: 240,
+    sparseInfillSpeed: 270,
+    travelSpeed: 500,
+    overhangSlowdown: true,
+    normalAccel: 10000,
+    outerWallAccel: 5000,
+    enableSupport: false,
+    supportType: 'tree',
+    supportThresholdAngle: 35,
+    brimType: 'outer_only',
+    brimWidth: 5,
+    zHopHeight: 0.4,
+    seamPosition: 'aligned',
+    adaptiveLayerHeight: false,
+    enableKamp: false,
+    levelingBeforePrint: true,
+    flowCalibrationOnStart: false,
+  },
+  '0.20mm Turbo CoreXY (Máx. Performance)': {
+    presetName: '0.20mm Turbo CoreXY (Máx. Performance)',
+    layerHeight: 0.2,
+    firstLayerHeight: 0.24,
+    lineWidth: 0.44,
+    wallLoops: 2,
+    topShellLayers: 4,
+    bottomShellLayers: 3,
+    sparseInfillDensity: 12,
+    sparseInfillPattern: 'grid',
+    outerWallSpeed: 220,
+    innerWallSpeed: 300,
+    sparseInfillSpeed: 300,
+    travelSpeed: 600,
+    overhangSlowdown: true,
+    normalAccel: 16000,
+    outerWallAccel: 8000,
+    enableSupport: false,
+    supportType: 'tree',
+    supportThresholdAngle: 35,
+    brimType: 'skirt',
+    brimWidth: 3,
+    zHopHeight: 0.2,
+    seamPosition: 'nearest',
+    adaptiveLayerHeight: false,
+    enableKamp: true,
+    levelingBeforePrint: false,
+    flowCalibrationOnStart: false,
+  },
+  '0.12mm Alta Qualidade (Detalhe Fino)': {
+    presetName: '0.12mm Alta Qualidade (Detalhe Fino)',
+    layerHeight: 0.12,
+    firstLayerHeight: 0.2,
+    lineWidth: 0.4,
+    wallLoops: 3,
+    topShellLayers: 6,
+    bottomShellLayers: 5,
+    sparseInfillDensity: 15,
+    sparseInfillPattern: 'gyroid',
+    outerWallSpeed: 100,
+    innerWallSpeed: 180,
+    sparseInfillSpeed: 200,
+    travelSpeed: 450,
+    overhangSlowdown: true,
+    normalAccel: 7000,
+    outerWallAccel: 3500,
+    enableSupport: true,
+    supportType: 'tree',
+    supportThresholdAngle: 30,
+    brimType: 'outer_only',
+    brimWidth: 5,
+    zHopHeight: 0.4,
+    seamPosition: 'aligned',
+    adaptiveLayerHeight: true,
+    enableKamp: true,
+    levelingBeforePrint: true,
+    flowCalibrationOnStart: true,
+  },
+  '0.24mm Protótipo / Peça Mecânica': {
+    presetName: '0.24mm Protótipo / Peça Mecânica',
+    layerHeight: 0.24,
+    firstLayerHeight: 0.28,
+    lineWidth: 0.45,
+    wallLoops: 4,
+    topShellLayers: 5,
+    bottomShellLayers: 4,
+    sparseInfillDensity: 25,
+    sparseInfillPattern: 'gyroid',
+    outerWallSpeed: 150,
+    innerWallSpeed: 230,
+    sparseInfillSpeed: 250,
+    travelSpeed: 500,
+    overhangSlowdown: true,
+    normalAccel: 10000,
+    outerWallAccel: 5000,
+    enableSupport: false,
+    supportType: 'normal',
+    supportThresholdAngle: 40,
+    brimType: 'outer_only',
+    brimWidth: 6,
+    zHopHeight: 0.4,
+    seamPosition: 'back',
+    adaptiveLayerHeight: false,
+    enableKamp: false,
+    levelingBeforePrint: true,
+    flowCalibrationOnStart: false,
+  },
+};
+
+export const BUILD_PLATES: Record<BuildPlateType, { label: string; bedOffsetC: number; desc: string }> = {
+  textured_pei: {
+    label: 'PEI Texturizada AD5X (Original)',
+    bedOffsetC: 0,
+    desc: 'Placa magnética padrão da AD5X — ótima aderência para PLA, PETG e TPU.',
+  },
+  smooth_pei: {
+    label: 'PEI Lisa / Efeito Carbono',
+    bedOffsetC: 5,
+    desc: 'Base espelhada. Recomenda-se +5 °C na mesa e cola bastão para PETG.',
+  },
+  cool_plate: {
+    label: 'Cool Plate / Baixa Temp (PLA)',
+    bedOffsetC: -15,
+    desc: 'Economia de energia e menos empenamento em peças grandes de PLA.',
+  },
+};
+
+export function validateIfsCompatibility(
+  slots: IfsSlot[],
+  usedSlotIndices: number[],
+  nozzleSize: NozzleSize,
+  firmwareMode: FirmwareMode,
+  process: ProcessSettings,
+  flush: FlushSettings
+): SliceWarning[] {
+  const warnings: SliceWarning[] = [];
+  const active = usedSlotIndices.map((idx) => slots[idx]).filter(Boolean);
+
+  if (active.length > 1) {
+    const bedTemps = active.map((s) => s.bedTemp);
+    const nozzleTemps = active.map((s) => s.nozzleTemp);
+    const bedDelta = Math.max(...bedTemps) - Math.min(...bedTemps);
+    const nozzleDelta = Math.max(...nozzleTemps) - Math.min(...nozzleTemps);
+
+    if (bedDelta > 25 || nozzleDelta > 45) {
+      warnings.push({
+        severity: 'error',
+        code: 'IFS_TEMP_MISMATCH',
+        title: 'Incompatibilidade térmica entre canais do IFS',
+        detail: `Diferença de ${nozzleDelta}°C no bico / ${bedDelta}°C na mesa entre ${active
+          .map((s) => `C${s.slotId} (${s.material})`)
+          .join(', ')}. O firmware Stock da AD5X bloqueia fatiamento de materiais muito distantes (ex: PLA + ABS).`,
+      });
+    }
+  }
+
+  for (const s of active) {
+    if ((s.material === 'ABS' || s.material === 'ASA') && s.bedTemp >= 95) {
+      warnings.push({
+        severity: 'warning',
+        code: 'AD5X_OPEN_FRAME_WARP',
+        title: `${s.material} em estrutura aberta na AD5X`,
+        detail:
+          'A AD5X é CoreXY aberta de fábrica. Sem kit de fechamento (enclosure), ABS/ASA pode empenar; use brim de 8 mm e ventilação ≤ 20%.',
+      });
+    }
+    if (s.material === 'TPU-64D' && nozzleSize < 0.6) {
+      warnings.push({
+        severity: 'info',
+        code: 'AD5X_TPU_NOZZLE',
+        title: 'Dica Flashforge para TPU 64D no IFS',
+        detail:
+          'A Flashforge recomenda bico de 0.6 mm para TPU 64D multicolor no IFS para evitar entupimentos; com 0.4 mm mantenha fluxo ≤ 8 mm³/s.',
+      });
+    }
+  }
+
+  if (!process.overhangSlowdown) {
+    warnings.push({
+      severity: 'warning',
+      code: 'AD5X_NO_AUX_FAN',
+      title: 'AD5X não possui ventoinha auxiliar lateral',
+      detail:
+        'Ative "Desacelerar em Overhangs" para evitar cantos arrebitados em balanços > 45° na AD5X.',
+    });
+  }
+
+  if (firmwareMode === 'stock' && active.length > 1) {
+    warnings.push({
+      severity: 'info',
+      code: 'STOCK_FLUSH_LIMIT',
+      title: 'Dica Anti-Desperdício (Stock vs Z-Mod)',
+      detail:
+        flush.retractBeforeCutMm > 0
+          ? 'Retração antes do corte exige firmware Z-Mod + QuickSwap-5X. No Stock, o corte é fixo pelo firmware — exporte em .gcode.3mf e use Purga no Preenchimento para economizar!'
+          : 'No Firmware Stock, a purga no bico tem mínimo fixo. Ativar Purga no Preenchimento ou migrar para Z-Mod + QuickSwap-5X reduz o "poop" em até 45–60%.',
+    });
+  }
+
+  return warnings;
+}
+
+export function generateZModQuickSwapConfig(flush: FlushSettings, slots: IfsSlot[]): string {
+  const avgPa = (slots.reduce((acc, s) => acc + s.pressureAdvance, 0) / slots.length).toFixed(3);
+  return `# ============================================================================
+# FF-AD5X BambOrca Slicer — Pacote de Otimização Z-Mod + QuickSwap-5X + KAMP
+# Gerado automaticamente para Flashforge AD5X (CoreXY 220x220x220, IFS 4 Cores)
+# ============================================================================
+# INSTRUÇÕES SEGURAS:
+# 1. Faça backup do seu printer.cfg / mod_data no Fluidd antes de aplicar.
+# 2. Envie este arquivo para mod_data/ad5x_bamborca_macros.cfg no Fluidd.
+# 3. Adicione [include ad5x_bamborca_macros.cfg] no seu user.cfg do Z-Mod.
+# ============================================================================
+
+[gcode_macro BAMBORCA_CONFIG]
+variable_retract_before_cut: ${flush.retractBeforeCutMm.toFixed(1)}
+variable_ifs_feed_speed: ${flush.ifsFeedSpeedMmMin}
+variable_early_park_z_hop: 5.0
+variable_cutter_park_x: 15.0
+variable_cutter_park_y: 215.0
+variable_default_pa: ${avgPa}
+gcode:
+  RESPOND MSG="BambOrca AD5X Otimizado carregado | Retract-Before-Cut=${flush.retractBeforeCutMm}mm | IFS Speed=${flush.ifsFeedSpeedMmMin}"
+
+[gcode_macro BAMBORCA_EARLY_PARK_SWAP]
+description: Estaciona o bico longe da peça antes do corte para eliminar bolhas e economizar purga
+gcode:
+  {% set target_tool = params.TOOL|default(0)|int %}
+  {% set retract_len = printer["gcode_macro BAMBORCA_CONFIG"].retract_before_cut|float %}
+  {% set park_x = printer["gcode_macro BAMBORCA_CONFIG"].cutter_park_x|float %}
+  {% set park_y = printer["gcode_macro BAMBORCA_CONFIG"].cutter_park_y|float %}
+  SAVE_GCODE_STATE NAME=BAMBORCA_SWAP_STATE
+  G91
+  {% if printer.toolhead.position.z < 212 %}
+    G1 Z5.0 F3000 ; Afasta a mesa 5mm antes de mover
+  {% endif %}
+  G90
+  G1 X{park_x} Y{park_y} F24000 ; Estacionamento antecipado perto do cortador
+  {% if retract_len > 0 %}
+    ; Retração antes do corte (Retract-Before-Cut): puxa filamento da zona quente
+    M83
+    G1 E-{retract_len} F1800
+    G4 P250
+  {% endif %}
+  ; Aciona troca otimizada do canal IFS (0..3)
+  COLOR INDEX={target_tool}
+  RESTORE_GCODE_STATE NAME=BAMBORCA_SWAP_STATE MOVE=1 MOVE_SPEED=350
+
+[gcode_macro BAMBORCA_CALIBRATE_QUICKSWAP]
+description: Guia de calibração de velocidade e distância do IFS (QuickSwap-5X)
+gcode:
+  RESPOND MSG="1) Garanta extrusora vazia e execute: QS_IFS_CALIBRATION_SPEED"
+  RESPOND MSG="2) Para calibrar recuo combinado (bico frio): QS_IFS_CALIBRATION_COMBINED_UNLOAD"
+  RESPOND MSG="3) Salve filament_ifs_speed=${flush.ifsFeedSpeedMmMin} e filament_unload_after_cutting=23"
+`;
+}
+
+export function buildOrcaProfileBundle(
+  nozzleSize: NozzleSize,
+  firmwareMode: FirmwareMode,
+  process: ProcessSettings,
+  slots: IfsSlot[],
+  flush: FlushSettings
+): Record<string, unknown> {
+  return {
+    generator: 'FF-AD5X BambOrca Slicer v1.0.0',
+    printer_model: 'Flashforge AD5X',
+    firmware_mode: firmwareMode,
+    machine_profile: {
+      name: `Flashforge AD5X ${nozzleSize}mm (${firmwareMode === 'stock' ? 'Stock IFS' : 'Z-Mod QuickSwap'})`,
+      printable_area: ['0x0', '220x0', '220x220', '0x220'],
+      printable_height: '220',
+      nozzle_diameter: [String(nozzleSize)],
+      gcode_flavor: 'klipper',
+      machine_max_speed_x: ['600'],
+      machine_max_speed_y: ['600'],
+      machine_max_acceleration_x: ['20000'],
+      machine_max_acceleration_y: ['20000'],
+      retract_length_toolchange: [firmwareMode === 'stock' ? '0' : String(flush.retractBeforeCutMm)],
+      parking_pos_retraction: '1',
+      machine_start_gcode:
+        firmwareMode === 'stock'
+          ? 'M190 S[bed_temperature_initial_layer_single]\nM109 S[nozzle_temperature_initial_layer]\nG28\nT[initial_extruder]'
+          : 'START_PRINT EXTRUDER_TEMP=[nozzle_temperature_initial_layer] BED_TEMP=[bed_temperature_initial_layer_single]\nSET_PRINT_STATS_INFO TOTAL_LAYER=[total_layer_count]',
+      change_filament_gcode:
+        firmwareMode === 'stock'
+          ? 'T[next_extruder]'
+          : 'BAMBORCA_EARLY_PARK_SWAP TOOL=[next_extruder]',
+      machine_end_gcode: firmwareMode === 'stock' ? 'M104 S0\nM140 S0\nG28 X Y\nM84' : 'END_PRINT',
+    },
+    process_profile: {
+      name: process.presetName,
+      layer_height: String(process.layerHeight),
+      initial_layer_print_height: String(process.firstLayerHeight),
+      line_width: String(process.lineWidth),
+      wall_loops: String(process.wallLoops),
+      top_shell_layers: String(process.topShellLayers),
+      bottom_shell_layers: String(process.bottomShellLayers),
+      sparse_infill_density: `${process.sparseInfillDensity}%`,
+      sparse_infill_pattern: process.sparseInfillPattern,
+      outer_wall_speed: String(process.outerWallSpeed),
+      inner_wall_speed: String(process.innerWallSpeed),
+      sparse_infill_speed: String(process.sparseInfillSpeed),
+      travel_speed: String(process.travelSpeed),
+      flush_into_infill: flush.flushIntoInfill ? '1' : '0',
+      flush_into_support: flush.flushIntoSupport ? '1' : '0',
+      flush_multiplier: String(flush.multiplier),
+      enable_prime_tower: flush.enablePrimeTower ? '1' : '0',
+    },
+    ifs_filaments: slots.map((s) => ({
+      slot: s.slotId,
+      tool: `T${s.toolIndex}`,
+      name: s.name,
+      type: s.material,
+      color: s.colorHex,
+      nozzle_temperature: s.nozzleTemp,
+      bed_temperature: s.bedTemp,
+      filament_flow_ratio: s.flowRatio,
+      pressure_advance: s.pressureAdvance,
+      filament_max_volumetric_speed: s.maxVolumetricSpeed,
+      retraction_length: s.retractionLength,
+    })),
+    flush_volumes_matrix_mm3: flush.matrix,
+  };
+}

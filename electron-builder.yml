@@ -1,0 +1,33 @@
+appId: com.mamare.ffad5x.bamborca
+productName: FF-AD5X BambOrca Slicer
+copyright: Copyright © 2026 FF-AD5X BambOrca Contributors (MIT Open-Source)
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+asar: true
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  artifactName: "${productName}-${version}-${os}-${arch}-${target}.${ext}"
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: FF-AD5X BambOrca Slicer
+linux:
+  target:
+    - AppImage
+  category: Graphics
+mac:
+  target:
+    - dmg
+  category: public.app-category.graphics-design

@@ -1,0 +1,39 @@
+name: Build Windows Desktop Installer (.exe)
+
+on:
+  push:
+    branches: [main, "feat/**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bun run lint
+
+      - name: Build renderer and Electron main
+        run: bun run build && bun run build:electron
+
+      - name: Package Windows NSIS Installer & Portable EXE
+        run: bunx electron-builder --win --x64 --publish never
+
+      - name: Upload Windows EXE Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FF-AD5X-BambOrca-Slicer-Windows-x64
+          path: |
+            release/*.exe
+            release/*.blockmap

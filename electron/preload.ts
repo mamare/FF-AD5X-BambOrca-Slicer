@@ -1,0 +1,105 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+export interface ElectronBridgeAPI {
+  isDesktop: boolean;
+  platform: NodeJS.Platform;
+  windowMinimize: () => Promise<void>;
+  windowMaximizeToggle: () => Promise<boolean>;
+  windowClose: () => Promise<void>;
+  openModelDialog: () => Promise<{ name: string; buffer: Uint8Array } | null>;
+  saveFileDialog: (options: {
+    defaultPath: string;
+    filters: Array<{ name: string; extensions: string[] }>;
+    data: Uint8Array | string;
+  }) => Promise<{ saved: boolean; filePath?: string }>;
+  pickExecutableDialog: () => Promise<string | null>;
+  saveLocalStore: (key: string, value: unknown) => Promise<boolean>;
+  loadLocalStore: <T = unknown>(key: string) => Promise<T | null>;
+  discoverAD5X: () => Promise<Array<{ ip: string; name: string; serialNumber: string; port: number }>>;
+  getAD5XDetail: (config: { ip: string; serialNumber: string; checkCode: string }) => Promise<{
+    ok: boolean;
+    data?: unknown;
+    error?: string;
+  }>;
+  sendAD5XControl: (
+    config: { ip: string; serialNumber: string; checkCode: string },
+    command: 'pause' | 'resume' | 'cancel' | 'led_on' | 'led_off'
+  ) => Promise<{ ok: boolean; message: string }>;
+  uploadAndPrintAD5X: (payload: {
+    config: { ip: string; serialNumber: string; checkCode: string };
+    fileName: string;
+    fileBytes: Uint8Array;
+    printNow: boolean;
+    levelingBeforePrint: boolean;
+    flowCalibration: boolean;
+    useMatlStation: boolean;
+    gcodeToolCnt: number;
+    materialMappings: Array<{
+      toolId: number;
+      slotId: number;
+      materialName: string;
+      toolMaterialColor: string;
+      slotMaterialColor: string;
+    }>;
+  }) => Promise<{ ok: boolean; message: string }>;
+  pingTcp8899: (ip: string) => Promise<{ ok: boolean; output?: string; error?: string }>;
+  getMoonrakerDetail: (ip: string, port?: number) => Promise<{
+    ok: boolean;
+    data?: unknown;
+    error?: string;
+  }>;
+  sendMoonrakerGcode: (ip: string, script: string, port?: number) => Promise<{ ok: boolean; message: string }>;
+  uploadMoonrakerFile: (payload: {
+    ip: string;
+    port?: number;
+    fileName: string;
+    fileBytes: Uint8Array;
+    printNow: boolean;
+  }) => Promise<{ ok: boolean; message: string }>;
+  detectOrcaCli: (customPath?: string) => Promise<{
+    detected: boolean;
+    executablePath: string;
+    version: string;
+    engineLabel: string;
+  }>;
+  listOllamaModels: (baseUrl?: string) => Promise<{
+    online: boolean;
+    models: string[];
+    error?: string;
+  }>;
+  chatLocalLlm: (
+    config: {
+      provider: 'builtin' | 'ollama' | 'openai_compatible';
+      baseUrl: string;
+      model: string;
+      apiKey?: string;
+    },
+    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+  ) => Promise<{ ok: boolean; reply?: string; error?: string }>;
+}
+
+const api: ElectronBridgeAPI = {
+  isDesktop: true,
+  platform: process.platform,
+  windowMinimize: () => ipcRenderer.invoke('window:minimize'),
+  windowMaximizeToggle: () => ipcRenderer.invoke('window:maximize-toggle'),
+  windowClose: () => ipcRenderer.invoke('window:close'),
+  openModelDialog: () => ipcRenderer.invoke('dialog:open-model'),
+  saveFileDialog: (options) => ipcRenderer.invoke('dialog:save-file', options),
+  pickExecutableDialog: () => ipcRenderer.invoke('dialog:pick-executable'),
+  saveLocalStore: (key, value) => ipcRenderer.invoke('store:save', key, value),
+  loadLocalStore: (key) => ipcRenderer.invoke('store:load', key),
+  discoverAD5X: () => ipcRenderer.invoke('ad5x:discover'),
+  getAD5XDetail: (config) => ipcRenderer.invoke('ad5x:detail', config),
+  sendAD5XControl: (config, command) => ipcRenderer.invoke('ad5x:control', config, command),
+  uploadAndPrintAD5X: (payload) => ipcRenderer.invoke('ad5x:upload-print', payload),
+  pingTcp8899: (ip) => ipcRenderer.invoke('ad5x:ping-tcp', ip),
+  getMoonrakerDetail: (ip, port) => ipcRenderer.invoke('moonraker:detail', ip, port),
+  sendMoonrakerGcode: (ip, script, port) => ipcRenderer.invoke('moonraker:gcode', ip, script, port),
+  uploadMoonrakerFile: (payload) => ipcRenderer.invoke('moonraker:upload', payload),
+  detectOrcaCli: (customPath) => ipcRenderer.invoke('orca:detect', customPath),
+  listOllamaModels: (baseUrl) => ipcRenderer.invoke('agent:ollama-models', baseUrl),
+  chatLocalLlm: (config, messages) => ipcRenderer.invoke('agent:chat', config, messages),
+};
+
+contextBridge.exposeInMainWorld('electronAPI', api);

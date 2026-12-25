@@ -1,8 +1,947 @@
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
- */
+import { CheckCircle2, AlertCircle } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AgentCopilotDrawer } from './components/AgentCopilotDrawer';
+import { CalibrationStudio } from './components/CalibrationStudio';
+import { DevicePanel } from './components/DevicePanel';
+import { FlushMatrixModal } from './components/FlushMatrixModal';
+import { PrepareSidebar } from './components/PrepareSidebar';
+import { PreviewPanel } from './components/PreviewPanel';
+import { TitleBar } from './components/TitleBar';
+import { Viewport3D } from './components/Viewport3D';
+import {
+  buildOrcaProfileBundle,
+  computeAutoFlushMatrix,
+  createDefaultFlushSettings,
+  DEFAULT_IFS_SLOTS,
+  PROCESS_PRESETS,
+} from './data/ad5xPresets';
+import {
+  buildOpenSourceLlmSystemPrompt,
+  evaluatePrintWatchdog,
+  runBuiltinAD5XAgent,
+} from './engine/ad5xAgent';
+import { buildAD5XGcode3mf, triggerDesktopOrBrowserDownload } from './engine/export3mf';
+import { createCalibrationModel, createSampleModel, loadModelFromBuffer } from './engine/meshLoader';
+import { slicePlate } from './engine/slicerEngine';
+import type {
+  AD5XTelemetry,
+  AgentAction,
+  AgentMessage,
+  AgentProviderSettings,
+  AppTab,
+  BuildPlateType,
+  CalibrationType,
+  FirmwareMode,
+  FlushSettings,
+  IfsSlot,
+  NozzleSize,
+  PreviewColorMode,
+  PrinterConnectionSettings,
+  PrintJobRecord,
+  ProcessSettings,
+  SceneModel,
+  SliceResult,
+} from './types/slicer';
+
+const INITIAL_TELEMETRY: AD5XTelemetry = {
+  online: true,
+  printerName: 'Flashforge AD5X (Simulação Stock)',
+  firmwareVersion: 'v3.1.5 Stock IFS',
+  status: 'idle',
+  nozzleTemp: 28.4,
+  nozzleTarget: 0,
+  bedTemp: 25.1,
+  bedTarget: 0,
+  progress: 0,
+  currentLayer: 0,
+  totalLayers: 0,
+  currentFile: '',
+  fanSpeedPercent: 0,
+  ledOn: true,
+  cameraStreamUrl: '',
+  ifsBays: [
+    { slotId: 1, loaded: true, materialName: 'HS-PLA', colorHex: '#00b36b', active: true },
+    { slotId: 2, loaded: true, materialName: 'HS-PLA', colorHex: '#f1f5f9', active: false },
+    { slotId: 3, loaded: true, materialName: 'PLA', colorHex: '#1f2329', active: false },
+    { slotId: 4, loaded: true, materialName: 'PLA', colorHex: '#f97316', active: false },
+  ],
+};
 
 export default function App() {
-  return <div></div>;
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const [activeTab, setActiveTab] = useState<AppTab>('prepare');
+  const [firmwareMode, setFirmwareMode] = useState<FirmwareMode>('stock');
+  const [nozzleSize, setNozzleSize] = useState<NozzleSize>(0.4);
+  const [plateType, setPlateType] = useState<BuildPlateType>('textured_pei');
+  const [slots, setSlots] = useState<IfsSlot[]>(DEFAULT_IFS_SLOTS);
+  const [flush, setFlush] = useState<FlushSettings>(() =>
+    createDefaultFlushSettings(DEFAULT_IFS_SLOTS, 'stock')
+  );
+  const [process, setProcess] = useState<ProcessSettings>(
+    PROCESS_PRESETS['0.20mm Padrão AD5X (Equilibrado)']
+  );
+
+  // Initialize build plate with 4-color AD5X Badge sample so user sees live IFS immediately
+  const [models, setModels] = useState<SceneModel[]>(() => [createSampleModel('ad5x_badge_4color')]);
+  const [selectedModelId, setSelectedModelId] = useState<string | null>(() => null);
+
+  const [sliceResult, setSliceResult] = useState<SliceResult | null>(null);
+  const [isSlicing, setIsSlicing] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [previewLayer, setPreviewLayer] = useState(1);
+  const [previewColorMode, setPreviewColorMode] = useState<PreviewColorMode>('filament');
+  const [flushModalOpen, setFlushModalOpen] = useState(false);
+
+  // Device LAN & Telemetry State
+  const [connection, setConnection] = useState<PrinterConnectionSettings>({
+    protocol: 'stock_8898',
+    ip: '192.168.1.58',
+    port: 8898,
+    serialNumber: '',
+    checkCode: '',
+    simulationMode: true,
+    orcaCliPath: '',
+    preferOrcaCli: false,
+  });
+  const [telemetry, setTelemetry] = useState<AD5XTelemetry>(INITIAL_TELEMETRY);
+  const [statusLog, setStatusLog] = useState<string>(
+    'Modo Simulação AD5X ativo. Desmarque "Modo Simulação" em Dispositivo para conectar à sua AD5X real na LAN.'
+  );
+  const [jobHistory, setJobHistory] = useState<PrintJobRecord[]>([]);
+
+  // Open-Source AD5X Agent State
+  const [agentOpen, setAgentOpen] = useState(true);
+  const [agentThinking, setAgentThinking] = useState(false);
+  const [agentProvider, setAgentProvider] = useState<AgentProviderSettings>({
+    provider: 'builtin',
+    baseUrl: 'http://127.0.0.1:11434',
+    model: 'qwen2.5:7b',
+    apiKey: '',
+    watchdogEnabled: true,
+    autoAnalyzeOnSlice: true,
+  });
+  const [agentMessages, setAgentMessages] = useState<AgentMessage[]>([
+    {
+      id: 'welcome_ad5x',
+      role: 'assistant',
+      timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+      source: 'builtin_expert',
+      content:
+        'Olá! Sou seu **Agente Copiloto AD5X Open-Source**.\n\nCarreguei um modelo de demonstração **4 Cores IFS** na mesa 220×220 mm da Flashforge AD5X. Clique em **Fatiar Mesa** para ver a simulação por camadas, a economia Anti-Desperdício e os caminhos 3D — ou importe seu próprio `.stl` / `.obj` / `.3mf`!',
+      actions: [
+        {
+          id: 'welcome_antipoop',
+          label: 'Otimizar Purga IFS (Anti-Poop)',
+          description: 'Configura Purga no Infill + Matriz Perceptual 4×4',
+          kind: 'optimize_antipoop',
+        },
+        {
+          id: 'welcome_zmod',
+          label: 'Simular Ganho Z-Mod + QuickSwap-5X',
+          description: 'Alterna para modo Klipper + Retract-Before-Cut 16mm',
+          kind: 'switch_zmod_quickswap',
+        },
+      ],
+    },
+  ]);
+
+  const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const showToast = useCallback((text: string, type: 'ok' | 'err' = 'ok') => {
+    setToast({ type, text });
+    window.setTimeout(() => setToast(null), 4200);
+  }, []);
+
+  // Select first model on initial mount
+  useEffect(() => {
+    if (!selectedModelId && models.length > 0) {
+      setSelectedModelId(models[0].id);
+    }
+  }, [models, selectedModelId]);
+
+  // Simulated AD5X print telemetry progression when simulation mode + printing
+  useEffect(() => {
+    if (!connection.simulationMode || telemetry.status !== 'printing') return;
+    const timer = window.setInterval(() => {
+      setTelemetry((prev) => {
+        if (prev.status !== 'printing') return prev;
+        const nextLayer = Math.min(prev.totalLayers, prev.currentLayer + 1);
+        const pct = prev.totalLayers > 0 ? Math.round((nextLayer / prev.totalLayers) * 100) : 100;
+        const done = nextLayer >= prev.totalLayers;
+        return {
+          ...prev,
+          currentLayer: nextLayer,
+          progress: pct,
+          nozzleTemp: done ? 48 : prev.nozzleTarget + (Math.random() - 0.5) * 1.4,
+          bedTemp: done ? 35 : prev.bedTarget + (Math.random() - 0.5) * 0.6,
+          fanSpeedPercent: done ? 0 : nextLayer > 2 ? 100 : 0,
+          status: done ? 'idle' : 'printing',
+        };
+      });
+    }, 1800);
+    return () => window.clearInterval(timer);
+  }, [connection.simulationMode, telemetry.status]);
+
+  // Watchdog live alerts
+  const watchdogAlerts = useMemo(() => {
+    if (!agentProvider.watchdogEnabled) return [];
+    return evaluatePrintWatchdog({
+      firmwareMode,
+      nozzleSize,
+      models,
+      slots,
+      process,
+      flush,
+      sliceResult,
+      telemetry,
+    });
+  }, [agentProvider.watchdogEnabled, firmwareMode, nozzleSize, models, slots, process, flush, sliceResult, telemetry]);
+
+  const handleToggleFirmwareMode = useCallback(() => {
+    setFirmwareMode((prev) => {
+      const next: FirmwareMode = prev === 'stock' ? 'zmod_quickswap' : 'stock';
+      setFlush((f) => ({
+        ...f,
+        matrix: computeAutoFlushMatrix(slots, next),
+        multiplier: next === 'zmod_quickswap' ? 0.65 : 0.8,
+        retractBeforeCutMm: next === 'zmod_quickswap' ? 16 : 0,
+        quickswapParallel: next === 'zmod_quickswap',
+        ifsFeedSpeedMmMin: next === 'zmod_quickswap' ? 2600 : 1200,
+      }));
+      setConnection((c) => ({
+        ...c,
+        protocol: next === 'zmod_quickswap' ? 'moonraker_7125' : 'stock_8898',
+        port: next === 'zmod_quickswap' ? 7125 : 8898,
+      }));
+      setProcess((p) => ({ ...p, enableKamp: next === 'zmod_quickswap' }));
+      setTelemetry((t) =>
+        connection.simulationMode
+          ? {
+              ...t,
+              printerName:
+                next === 'zmod_quickswap'
+                  ? 'Flashforge AD5X (Simulação Z-Mod)'
+                  : 'Flashforge AD5X (Simulação Stock)',
+              firmwareVersion: next === 'zmod_quickswap' ? 'Z-Mod 1.7 + QuickSwap-5X' : 'v3.1.5 Stock IFS',
+            }
+          : t
+      );
+      showToast(
+        next === 'zmod_quickswap'
+          ? 'Modo Z-Mod + QuickSwap-5X ativado (Retract-Before-Cut 16mm + KAMP + Moonraker 7125)'
+          : 'Modo Firmware Original Stock IFS ativado (Porta 8898 + .gcode.3mf)'
+      );
+      return next;
+    });
+  }, [slots, showToast]);
+
+  const handleUpdateSlot = useCallback((toolIndex: 0 | 1 | 2 | 3, patch: Partial<IfsSlot>) => {
+    setSlots((prev) => prev.map((s) => (s.toolIndex === toolIndex ? { ...s, ...patch } : s)));
+  }, []);
+
+  const handleUpdateModel = useCallback((id: string, patch: Partial<SceneModel>) => {
+    setModels((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)));
+  }, []);
+
+  const handleDuplicateModel = useCallback((id: string) => {
+    setModels((prev) => {
+      const target = prev.find((m) => m.id === id);
+      if (!target) return prev;
+      const clone: SceneModel = {
+        ...target,
+        id: `clone_${Date.now()}`,
+        name: `${target.name} (Cópia)`,
+        geometry: target.geometry.clone(),
+        position: [Math.min(75, target.position[0] + 35), target.position[1], target.position[2]],
+      };
+      setSelectedModelId(clone.id);
+      return [...prev, clone];
+    });
+  }, []);
+
+  const handleDeleteModel = useCallback((id: string) => {
+    setModels((prev) => {
+      const next = prev.filter((m) => m.id !== id);
+      setSelectedModelId((curr) => (curr === id ? next[0]?.id ?? null : curr));
+      return next;
+    });
+  }, []);
+
+  const handleImportModel = useCallback(async () => {
+    if (window.electronAPI?.openModelDialog) {
+      const file = await window.electronAPI.openModelDialog();
+      if (!file) return;
+      try {
+        const model = await loadModelFromBuffer(file.name, new Uint8Array(file.buffer).buffer, 0);
+        setModels((prev) => [...prev, model]);
+        setSelectedModelId(model.id);
+        setActiveTab('prepare');
+        showToast(`Modelo "${model.name}" importado para a mesa 220×220 mm.`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Erro ao importar modelo.', 'err');
+      }
+    } else {
+      fileInputRef.current?.click();
+    }
+  }, [showToast]);
+
+  const handleBrowserFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const model = await loadModelFromBuffer(file.name, buf, 0);
+      setModels((prev) => [...prev, model]);
+      setSelectedModelId(model.id);
+      setActiveTab('prepare');
+      showToast(`Modelo "${model.name}" importado para a mesa AD5X.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Erro ao ler arquivo 3D.', 'err');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleAddSampleModel = useCallback(
+    (preset: 'ad5x_badge_4color' | 'calibration_cube' | 'benchy_block' | 'ifs_keychain') => {
+      const sample = createSampleModel(preset);
+      setModels([sample]);
+      setSelectedModelId(sample.id);
+      setSliceResult(null);
+      setActiveTab('prepare');
+      showToast(`Modelo "${sample.name}" carregado na mesa AD5X.`);
+    },
+    [showToast]
+  );
+
+  const runSlice = useCallback(
+    (overrideModels?: SceneModel[]) => {
+      const targetModels = overrideModels ?? models;
+      setIsSlicing(true);
+      window.setTimeout(() => {
+        try {
+          const result = slicePlate({
+            models: targetModels,
+            slots,
+            process,
+            flush,
+            nozzleSize,
+            plateType,
+            firmwareMode,
+          });
+          setSliceResult(result);
+          setPreviewLayer(result.totalLayers);
+          setActiveTab('preview');
+          showToast(
+            `Fatiado em ${result.totalLayers} camadas • ${result.totalWeightGrams}g • Economia Anti-Poop: -${result.savedPurgeGrams}g`
+          );
+
+          if (agentProvider.autoAnalyzeOnSlice) {
+            const audit = runBuiltinAD5XAgent('Analisar meu fatiamento atual', {
+              firmwareMode,
+              nozzleSize,
+              models: targetModels,
+              slots,
+              process,
+              flush,
+              sliceResult: result,
+              telemetry,
+            });
+            setAgentMessages((prev) => [
+              ...prev,
+              {
+                id: `audit_${Date.now()}`,
+                role: 'assistant',
+                timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+                source: 'builtin_expert',
+                content: audit.reply,
+                actions: audit.actions,
+              },
+            ]);
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Falha ao fatiar mesa.', 'err');
+        } finally {
+          setIsSlicing(false);
+        }
+      }, 30);
+    },
+    [models, slots, process, flush, nozzleSize, plateType, firmwareMode, agentProvider.autoAnalyzeOnSlice, telemetry, showToast]
+  );
+
+  const handleGenerateCalibration = useCallback(
+    (
+      type: CalibrationType,
+      params: {
+        startValue: number;
+        endValue: number;
+        stepValue: number;
+        slotIndex: 0 | 1 | 2 | 3;
+        secondarySlotIndex?: 0 | 1 | 2 | 3;
+      }
+    ) => {
+      const calibModel = createCalibrationModel(type, params);
+      const nextModels = [calibModel];
+      setModels(nextModels);
+      setSelectedModelId(calibModel.id);
+      runSlice(nextModels);
+    },
+    [runSlice]
+  );
+
+  const handleExport3mf = useCallback(async () => {
+    if (!sliceResult) return;
+    setExportBusy(true);
+    try {
+      const jobName = (models[0]?.name || 'ad5x_plate').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const bytes = await buildAD5XGcode3mf({
+        result: sliceResult,
+        slots,
+        process,
+        flush,
+        nozzleSize,
+        firmwareMode,
+        jobName,
+      });
+      const res = await triggerDesktopOrBrowserDownload({
+        fileName: `${jobName}_AD5X.gcode.3mf`,
+        data: bytes,
+        filters: [{ name: 'Flashforge AD5X 3MF (.gcode.3mf)', extensions: ['3mf'] }],
+      });
+      if (res.saved) {
+        showToast(`Arquivo .gcode.3mf salvo (${res.filePath ?? 'Downloads'}). Pronto para remapeamento IFS na AD5X!`);
+      }
+    } finally {
+      setExportBusy(false);
+    }
+  }, [sliceResult, models, slots, process, flush, nozzleSize, firmwareMode, showToast]);
+
+  const handleExportGcode = useCallback(async () => {
+    if (!sliceResult) return;
+    setExportBusy(true);
+    try {
+      const jobName = (models[0]?.name || 'ad5x_plate').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const res = await triggerDesktopOrBrowserDownload({
+        fileName: `${jobName}_AD5X.gcode`,
+        data: sliceResult.gcode,
+        filters: [{ name: 'G-code Flashforge AD5X (.gcode)', extensions: ['gcode'] }],
+      });
+      if (res.saved) showToast(`G-code exportado (${sliceResult.gcodeLines} linhas).`);
+    } finally {
+      setExportBusy(false);
+    }
+  }, [sliceResult, models, showToast]);
+
+  const handleExportOrcaProfile = useCallback(async () => {
+    const bundle = buildOrcaProfileBundle(nozzleSize, firmwareMode, process, slots, flush);
+    const res = await triggerDesktopOrBrowserDownload({
+      fileName: `FF_AD5X_BambOrca_${firmwareMode}_Profile.json`,
+      data: JSON.stringify(bundle, null, 2),
+      filters: [{ name: 'OrcaSlicer JSON Profile (.json)', extensions: ['json'] }],
+    });
+    if (res.saved) showToast('Bundle de perfis OrcaSlicer / AD5X exportado!');
+  }, [nozzleSize, firmwareMode, process, slots, flush, showToast]);
+
+  const handleRefreshTelemetry = useCallback(async () => {
+    if (connection.simulationMode) {
+      setTelemetry((prev) => ({
+        ...prev,
+        online: true,
+        printerName:
+          firmwareMode === 'zmod_quickswap'
+            ? 'Flashforge AD5X (Simulação Z-Mod)'
+            : 'Flashforge AD5X (Simulação Stock)',
+        firmwareVersion: firmwareMode === 'zmod_quickswap' ? 'Z-Mod 1.7 + QuickSwap-5X' : 'v3.1.5 Stock IFS',
+        ifsBays: slots.map((s, i) => ({
+          slotId: s.slotId,
+          loaded: true,
+          materialName: s.material,
+          colorHex: s.colorHex,
+          active: i === 0,
+        })),
+      }));
+      setStatusLog('Simulação AD5X sincronizada com seus 4 canais IFS.');
+      return;
+    }
+
+    if (!window.electronAPI) {
+      setStatusLog('Conexão LAN direta exige o app desktop Electron (sem bloqueio CORS do navegador).');
+      return;
+    }
+
+    if (connection.protocol === 'moonraker_7125') {
+      const res = await window.electronAPI.getMoonrakerDetail(connection.ip, connection.port);
+      if (res.ok && res.data) {
+        setTelemetry(res.data);
+        setStatusLog(`Conectado ao Z-Mod/Moonraker em ${connection.ip}:${connection.port}.`);
+      } else {
+        setStatusLog(`Erro Moonraker: ${res.error ?? 'Sem resposta'}`);
+      }
+    } else {
+      const res = await window.electronAPI.getAD5XDetail({
+        ip: connection.ip,
+        serialNumber: connection.serialNumber,
+        checkCode: connection.checkCode,
+      });
+      if (res.ok && res.data) {
+        setTelemetry(res.data);
+        setStatusLog(`Conectado à Flashforge AD5X Stock em ${connection.ip}:8898.`);
+      } else {
+        setStatusLog(`Erro AD5X Stock: ${res.error ?? 'Verifique IP, Serial e Check Code'}`);
+      }
+    }
+  }, [connection, firmwareMode, slots]);
+
+  const handleSendControl = useCallback(
+    async (cmd: 'pause' | 'resume' | 'cancel' | 'led_on' | 'led_off') => {
+      if (connection.simulationMode) {
+        setTelemetry((prev) => ({
+          ...prev,
+          status:
+            cmd === 'pause'
+              ? 'paused'
+              : cmd === 'resume'
+                ? 'printing'
+                : cmd === 'cancel'
+                  ? 'idle'
+                  : prev.status,
+          ledOn: cmd === 'led_on' ? true : cmd === 'led_off' ? false : prev.ledOn,
+        }));
+        setStatusLog(`Comando "${cmd}" aplicado no Modo Simulação AD5X.`);
+        return;
+      }
+      if (!window.electronAPI) return;
+      if (connection.protocol === 'moonraker_7125') {
+        const macroMap = {
+          pause: 'PAUSE',
+          resume: 'RESUME',
+          cancel: 'CANCEL_PRINT',
+          led_on: 'LED_ON',
+          led_off: 'LED_OFF',
+        };
+        const res = await window.electronAPI.sendMoonrakerGcode(
+          connection.ip,
+          macroMap[cmd],
+          connection.port
+        );
+        setStatusLog(res.message);
+      } else {
+        const res = await window.electronAPI.sendAD5XControl(
+          {
+            ip: connection.ip,
+            serialNumber: connection.serialNumber,
+            checkCode: connection.checkCode,
+          },
+          cmd
+        );
+        setStatusLog(res.message);
+      }
+    },
+    [connection]
+  );
+
+  const handleSendSlicedPrint = useCallback(
+    async (slotMap: Record<number, number>, printNow: boolean) => {
+      if (!sliceResult) {
+        showToast('Fatie a mesa antes de enviar para a AD5X.', 'err');
+        return;
+      }
+
+      const jobName = `${(models[0]?.name || 'ad5x_job').replace(/[^a-zA-Z0-9_-]/g, '_')}.gcode.3mf`;
+      const bytes = await buildAD5XGcode3mf({
+        result: sliceResult,
+        slots,
+        process,
+        flush,
+        nozzleSize,
+        firmwareMode,
+        jobName,
+      });
+
+      const primarySlot = slots[sliceResult.usedSlots[0] ?? 0] ?? slots[0];
+
+      if (connection.simulationMode || !window.electronAPI) {
+        setTelemetry((prev) => ({
+          ...prev,
+          online: true,
+          status: printNow ? 'printing' : 'idle',
+          currentFile: jobName,
+          nozzleTarget: printNow ? primarySlot.nozzleTemp : 0,
+          nozzleTemp: printNow ? primarySlot.nozzleTemp - 1.5 : prev.nozzleTemp,
+          bedTarget: printNow ? primarySlot.bedTemp : 0,
+          bedTemp: printNow ? primarySlot.bedTemp - 0.5 : prev.bedTemp,
+          currentLayer: printNow ? 1 : 0,
+          totalLayers: sliceResult.totalLayers,
+          progress: printNow ? 2 : 0,
+          fanSpeedPercent: printNow ? 0 : 0,
+        }));
+        setJobHistory((prev) => [
+          {
+            id: `job_${Date.now()}`,
+            fileName: jobName,
+            startedAt: new Date().toLocaleTimeString('pt-BR'),
+            firmwareMode,
+            status: printNow ? 'printing' : 'completed',
+            weightGrams: sliceResult.totalWeightGrams,
+            savedPurgeGrams: sliceResult.savedPurgeGrams,
+            filamentChanges: sliceResult.filamentChanges,
+            durationLabel: `${Math.round(sliceResult.estimatedTimeSeconds / 60)} min`,
+          },
+          ...prev,
+        ]);
+        setActiveTab('device');
+        setStatusLog(
+          printNow
+            ? `[Simulação] "${jobName}" enviado e iniciado com mapeamento IFS (${sliceResult.usedSlots.length} canais). Watchdog monitorando!`
+            : `[Simulação] "${jobName}" salvo na memória da AD5X.`
+        );
+        showToast(printNow ? 'Impressão iniciada na AD5X (Watchdog ativo)!' : 'Arquivo enviado à AD5X!');
+        return;
+      }
+
+      if (connection.protocol === 'moonraker_7125') {
+        const res = await window.electronAPI.uploadMoonrakerFile({
+          ip: connection.ip,
+          port: connection.port,
+          fileName: jobName,
+          fileBytes: bytes,
+          printNow,
+        });
+        setStatusLog(res.message);
+        showToast(res.message, res.ok ? 'ok' : 'err');
+      } else {
+        const materialMappings = sliceResult.usedSlots.map((toolIdx) => {
+          const s = slots[toolIdx];
+          const targetBay = slotMap[toolIdx] ?? toolIdx + 1;
+          const bay = telemetry.ifsBays.find((b) => b.slotId === targetBay);
+          return {
+            toolId: toolIdx,
+            slotId: targetBay,
+            materialName: s.material,
+            toolMaterialColor: s.colorHex,
+            slotMaterialColor: bay?.colorHex ?? s.colorHex,
+          };
+        });
+        const res = await window.electronAPI.uploadAndPrintAD5X({
+          config: {
+            ip: connection.ip,
+            serialNumber: connection.serialNumber,
+            checkCode: connection.checkCode,
+          },
+          fileName: jobName,
+          fileBytes: bytes,
+          printNow,
+          levelingBeforePrint: process.levelingBeforePrint,
+          flowCalibration: process.flowCalibrationOnStart,
+          useMatlStation: sliceResult.usedSlots.length > 0,
+          gcodeToolCnt: sliceResult.usedSlots.length,
+          materialMappings,
+        });
+        setStatusLog(res.message);
+        showToast(res.message, res.ok ? 'ok' : 'err');
+      }
+    },
+    [sliceResult, models, slots, process, flush, nozzleSize, firmwareMode, connection, telemetry.ifsBays, showToast]
+  );
+
+  // Open-Source Agent chat handler
+  const handleSendAgentPrompt = useCallback(
+    async (text: string) => {
+      const now = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+      const userMsg: AgentMessage = {
+        id: `u_${Date.now()}`,
+        role: 'user',
+        content: text,
+        timestamp: now,
+        source: 'builtin_expert',
+      };
+      setAgentMessages((prev) => [...prev, userMsg]);
+      setAgentThinking(true);
+
+      const ctx = {
+        firmwareMode,
+        nozzleSize,
+        models,
+        slots,
+        process,
+        flush,
+        sliceResult,
+        telemetry,
+      };
+
+      try {
+        if (agentProvider.provider !== 'builtin' && window.electronAPI?.chatLocalLlm) {
+          const sysPrompt = buildOpenSourceLlmSystemPrompt(ctx);
+          const res = await window.electronAPI.chatLocalLlm(agentProvider, [
+            { role: 'system', content: sysPrompt },
+            { role: 'user', content: text },
+          ]);
+          if (res.ok && res.reply) {
+            const builtIn = runBuiltinAD5XAgent(text, ctx);
+            setAgentMessages((prev) => [
+              ...prev,
+              {
+                id: `a_${Date.now()}`,
+                role: 'assistant',
+                content: res.reply!,
+                timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+                source: agentProvider.provider === 'ollama' ? 'ollama' : 'openai_compatible',
+                actions: builtIn.actions,
+              },
+            ]);
+            return;
+          }
+        }
+
+        // Built-in AD5X Specialist Brain (instant, zero-dependency, offline fallback)
+        const result = runBuiltinAD5XAgent(text, ctx);
+        setAgentMessages((prev) => [
+          ...prev,
+          {
+            id: `a_${Date.now()}`,
+            role: 'assistant',
+            content: result.reply,
+            timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+            source: 'builtin_expert',
+            actions: result.actions,
+          },
+        ]);
+      } finally {
+        setAgentThinking(false);
+      }
+    },
+    [agentProvider, firmwareMode, nozzleSize, models, slots, process, flush, sliceResult, telemetry]
+  );
+
+  // Execute 1-click Agent actions directly on slicer or AD5X printer!
+  const handleExecuteAgentAction = useCallback(
+    (action: AgentAction) => {
+      if (action.kind === 'optimize_antipoop') {
+        setFlush((prev) => ({
+          ...prev,
+          matrix: computeAutoFlushMatrix(slots, firmwareMode),
+          multiplier: firmwareMode === 'zmod_quickswap' ? 0.58 : 0.72,
+          flushIntoInfill: true,
+          flushIntoSupport: true,
+          earlyNozzlePark: true,
+          primeTowerWidth: 26,
+        }));
+        showToast('Agente aplicou otimização Anti-Poop IFS (Purga no Infill + Matriz Perceptual)!');
+      } else if (action.kind === 'enable_overhang_protection') {
+        setProcess((prev) => ({ ...prev, overhangSlowdown: true }));
+        showToast('Proteção de overhang ativada para AD5X.');
+      } else if (action.kind === 'switch_zmod_quickswap') {
+        if (firmwareMode !== 'zmod_quickswap') handleToggleFirmwareMode();
+      } else if (action.kind === 'enable_supports') {
+        setProcess((prev) => ({ ...prev, enableSupport: true, supportType: 'tree' }));
+        showToast('Suporte Árvore Orgânico ativado.');
+      } else if (action.kind === 'apply_speed_profile') {
+        setProcess(PROCESS_PRESETS['0.20mm Turbo CoreXY (Máx. Performance)']);
+        showToast('Perfil Turbo CoreXY aplicado!');
+      } else if (action.kind === 'pause_printer') {
+        void handleSendControl('pause');
+      } else if (action.kind === 'generate_calibration') {
+        const type = (action.payload?.type as CalibrationType) ?? 'pressure_advance';
+        handleGenerateCalibration(type, {
+          startValue: type === 'ifs_flush' ? 80 : type === 'retraction' ? 0.2 : type === 'max_volumetric' ? 8 : 0,
+          endValue: type === 'ifs_flush' ? 430 : type === 'retraction' ? 1.6 : type === 'max_volumetric' ? 28 : 0.08,
+          stepValue: type === 'ifs_flush' ? 70 : type === 'retraction' ? 0.2 : type === 'max_volumetric' ? 2 : 0.01,
+          slotIndex: 0,
+          secondarySlotIndex: type === 'ifs_flush' ? 1 : undefined,
+        });
+      }
+    },
+    [slots, firmwareMode, handleToggleFirmwareMode, handleSendControl, handleGenerateCalibration, showToast]
+  );
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#16181c] text-[#eceff4] overflow-hidden">
+      {/* Hidden browser file fallback */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".stl,.obj,.3mf"
+        onChange={handleBrowserFileChange}
+        className="hidden"
+      />
+
+      {/* Custom Desktop TitleBar */}
+      <TitleBar
+        activeTab={activeTab}
+        onTabChange={setActiveTab}
+        firmwareMode={firmwareMode}
+        onToggleFirmwareMode={handleToggleFirmwareMode}
+        isSlicing={isSlicing}
+        onSlicePlate={() => runSlice()}
+        hasSliceResult={Boolean(sliceResult)}
+        agentOpen={agentOpen}
+        onToggleAgent={() => setAgentOpen((o) => !o)}
+        unreadAlerts={watchdogAlerts.length}
+        printerOnline={telemetry.online}
+      />
+
+      {/* Main Studio Workspace */}
+      <main className="flex-1 flex min-h-0 overflow-hidden relative">
+        {activeTab === 'prepare' && (
+          <>
+            <PrepareSidebar
+              nozzleSize={nozzleSize}
+              onNozzleSizeChange={setNozzleSize}
+              plateType={plateType}
+              onPlateTypeChange={setPlateType}
+              firmwareMode={firmwareMode}
+              slots={slots}
+              onUpdateSlot={handleUpdateSlot}
+              onOpenFlushModal={() => setFlushModalOpen(true)}
+              models={models}
+              selectedModelId={selectedModelId}
+              onSelectModel={setSelectedModelId}
+              onUpdateModel={handleUpdateModel}
+              process={process}
+              onUpdateProcess={(patch) => setProcess((p) => ({ ...p, ...patch }))}
+              onSelectProcessPreset={(name) => {
+                const found = PROCESS_PRESETS[name];
+                if (found) setProcess(found);
+              }}
+              flush={flush}
+              onUpdateFlush={(patch) => setFlush((f) => ({ ...f, ...patch }))}
+            />
+            <Viewport3D
+              mode="prepare"
+              models={models}
+              selectedModelId={selectedModelId}
+              onSelectModel={setSelectedModelId}
+              onUpdateModel={handleUpdateModel}
+              onDuplicateModel={handleDuplicateModel}
+              onDeleteModel={handleDeleteModel}
+              onImportModel={handleImportModel}
+              onAddSampleModel={handleAddSampleModel}
+              slots={slots}
+              flush={flush}
+              sliceResult={sliceResult}
+              previewLayer={previewLayer}
+              onPreviewLayerChange={setPreviewLayer}
+              previewColorMode={previewColorMode}
+              onPreviewColorModeChange={setPreviewColorMode}
+            />
+          </>
+        )}
+
+        {activeTab === 'preview' && (
+          <>
+            <PreviewPanel
+              sliceResult={sliceResult}
+              slots={slots}
+              onExport3mf={handleExport3mf}
+              onExportGcode={handleExportGcode}
+              onExportOrcaProfile={handleExportOrcaProfile}
+              onSendToPrinter={() => setActiveTab('device')}
+              exportBusy={exportBusy}
+            />
+            <Viewport3D
+              mode="preview"
+              models={models}
+              selectedModelId={selectedModelId}
+              onSelectModel={setSelectedModelId}
+              onUpdateModel={handleUpdateModel}
+              onDuplicateModel={handleDuplicateModel}
+              onDeleteModel={handleDeleteModel}
+              onImportModel={handleImportModel}
+              onAddSampleModel={handleAddSampleModel}
+              slots={slots}
+              flush={flush}
+              sliceResult={sliceResult}
+              previewLayer={previewLayer}
+              onPreviewLayerChange={setPreviewLayer}
+              previewColorMode={previewColorMode}
+              onPreviewColorModeChange={setPreviewColorMode}
+            />
+          </>
+        )}
+
+        {activeTab === 'calibration' && (
+          <CalibrationStudio
+            slots={slots}
+            flush={flush}
+            onGenerateAndSlice={handleGenerateCalibration}
+            onApplySlotCalibration={(toolIdx, patch, label) => {
+              handleUpdateSlot(toolIdx, patch);
+              showToast(`${label} salvo no Canal IFS ${toolIdx + 1}!`);
+            }}
+            onApplyFlushCell={(fromIdx, toIdx, vol) => {
+              setFlush((prev) => ({
+                ...prev,
+                matrix: prev.matrix.map((row, ri) =>
+                  row.map((cell, ci) => (ri === fromIdx && ci === toIdx ? vol : cell))
+                ),
+              }));
+              showToast(`Purga IFS C${fromIdx + 1}→C${toIdx + 1} calibrada para ${vol} mm³!`);
+            }}
+          />
+        )}
+
+        {activeTab === 'device' && (
+          <DevicePanel
+            connection={connection}
+            onUpdateConnection={(patch) => setConnection((c) => ({ ...c, ...patch }))}
+            telemetry={telemetry}
+            onRefreshTelemetry={handleRefreshTelemetry}
+            onSendControl={handleSendControl}
+            onSendSlicedPrint={handleSendSlicedPrint}
+            firmwareMode={firmwareMode}
+            onFirmwareModeChange={(m) => {
+              if (m !== firmwareMode) handleToggleFirmwareMode();
+            }}
+            slots={slots}
+            flush={flush}
+            sliceResult={sliceResult}
+            jobHistory={jobHistory}
+            statusLog={statusLog}
+          />
+        )}
+
+        {/* Open-Source AD5X Agent Copilot & Print Watchdog Drawer */}
+        <AgentCopilotDrawer
+          open={agentOpen}
+          onClose={() => setAgentOpen(false)}
+          messages={agentMessages}
+          onSendPrompt={handleSendAgentPrompt}
+          onExecuteAction={handleExecuteAgentAction}
+          isThinking={agentThinking}
+          alerts={watchdogAlerts}
+          telemetry={telemetry}
+          providerSettings={agentProvider}
+          onUpdateProvider={(patch) => setAgentProvider((p) => ({ ...p, ...patch }))}
+        />
+
+        {/* Toast Notification */}
+        {toast && (
+          <div
+            className={`fixed top-14 right-4 max-w-md px-3.5 py-2 rounded-lg shadow-2xl border text-[12px] font-medium flex items-center gap-2 z-50 pointer-events-none ${
+              toast.type === 'ok'
+                ? 'bg-[#16221c]/95 border-[#00b36b]/60 text-[#34d399]'
+                : 'bg-[#2a1618]/95 border-[#ef4444]/60 text-[#fca5a5]'
+            }`}
+          >
+            {toast.type === 'ok' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0" />
+            )}
+            <span>{toast.text}</span>
+          </div>
+        )}
+      </main>
+
+      {/* 4x4 IFS Flush Matrix Modal */}
+      <FlushMatrixModal
+        open={flushModalOpen}
+        onClose={() => setFlushModalOpen(false)}
+        slots={slots}
+        flush={flush}
+        firmwareMode={firmwareMode}
+        onUpdateFlush={(patch) => setFlush((f) => ({ ...f, ...patch }))}
+      />
+    </div>
+  );
 }
