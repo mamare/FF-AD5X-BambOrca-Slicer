@@ -257,7 +257,7 @@ export function AgentCopilotDrawer({
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder="Pergunte sobre fatiamento, IFS, Z-Mod ou impressão..."
+                placeholder="Pergunte sobre fatiamento, IFS ou AD5X..."
                 className="flex-1 bg-[#1e2128] border border-[#323846] focus:border-[#00c978] rounded-md px-2.5 py-1.5 text-[12px] text-white outline-none"
               />
               <button

@@ -18,6 +18,7 @@ interface Seg2D {
   y1: number;
   x2: number;
   y2: number;
+  slotIndex?: 0 | 1 | 2 | 3;
 }
 
 const FILAMENT_AREA_MM2 = Math.PI * (1.75 / 2) ** 2; // ~2.40528 mm²
@@ -94,7 +95,12 @@ function extractWorldTriangles(model: SceneModel): {
 /**
  * Intersects all triangles with horizontal plane z = planeZ, returning 2D perimeter segments.
  */
-function sliceTrianglesAtZ(triangles: Float32Array, planeZ: number): Seg2D[] {
+function sliceTrianglesAtZ(
+  triangles: Float32Array,
+  planeZ: number,
+  faceSlotMap?: Record<number, 0 | 1 | 2 | 3>,
+  fallbackSlot: 0 | 1 | 2 | 3 = 0
+): Seg2D[] {
   const segs: Seg2D[] = [];
   const triCount = Math.floor(triangles.length / 9);
   const eps = 1e-5;
@@ -135,7 +141,15 @@ function sliceTrianglesAtZ(triangles: Float32Array, planeZ: number): Seg2D[] {
       const dx = pts[1][0] - pts[0][0];
       const dy = pts[1][1] - pts[0][1];
       if (dx * dx + dy * dy > 1e-4) {
-        segs.push({ x1: pts[0][0], y1: pts[0][1], x2: pts[1][0], y2: pts[1][1] });
+        const slot =
+          faceSlotMap && faceSlotMap[t] !== undefined ? faceSlotMap[t] : fallbackSlot;
+        segs.push({
+          x1: pts[0][0],
+          y1: pts[0][1],
+          x2: pts[1][0],
+          y2: pts[1][1],
+          slotIndex: slot,
+        });
       }
     }
   }
@@ -323,11 +337,14 @@ export function slicePlate(options: {
   let activeSlot: 0 | 1 | 2 | 3 = resolveSlotForHeight(visibleModels[0], 0.1);
   usedSlotSet.add(activeSlot);
 
-  // Check if multi-color across the whole plate
+  // Check if multi-color across the whole plate (object slots, Z bands, OR faceSlotMap painting/AI segmentation)
   const allCandidateSlots = new Set<number>();
   for (const m of visibleModels) {
     allCandidateSlots.add(m.slotIndex);
     for (const b of m.colorBands) allCandidateSlots.add(b.slotIndex);
+    if (m.faceSlotMap) {
+      for (const s of Object.values(m.faceSlotMap)) allCandidateSlots.add(s);
+    }
   }
   const isMultiColor = allCandidateSlots.size > 1;
 
@@ -508,180 +525,234 @@ export function slicePlate(options: {
     // Slice each visible model on this Z plane
     for (const item of extracted) {
       if (slicePlaneZ < item.minZ || slicePlaneZ > item.maxZ) continue;
-      const contour = sliceTrianglesAtZ(item.triangles, slicePlaneZ);
+      const localZ = slicePlaneZ - item.minZ;
+      const fallbackSlot = resolveSlotForHeight(item.model, localZ);
+      const contour = sliceTrianglesAtZ(
+        item.triangles,
+        slicePlaneZ,
+        item.model.faceSlotMap,
+        fallbackSlot
+      );
       if (contour.length === 0) continue;
 
-      const localZ = slicePlaneZ - item.minZ;
-      const neededSlot = resolveSlotForHeight(item.model, localZ);
-      const slotCfg = slots[neededSlot] ?? slots[0];
-      usedSlotSet.add(neededSlot);
-      layerSlotSet.add(neededSlot);
-
-      // Handle IFS Automatic Filament Change!
-      if (neededSlot !== activeSlot) {
-        filamentChanges++;
-        const rawMatrixVol = flush.matrix[activeSlot]?.[neededSlot] ?? 240;
-        let effectivePurgeMm3 = rawMatrixVol * flush.multiplier;
-
-        // Apply AD5X Anti-Poop savings
-        if (flush.flushIntoInfill) effectivePurgeMm3 *= 0.72;
-        if (flush.flushIntoSupport && process.enableSupport) effectivePurgeMm3 *= 0.85;
-        if (flush.flushIntoObject) effectivePurgeMm3 *= 0.82;
-        if (firmwareMode === 'zmod_quickswap' && flush.retractBeforeCutMm > 0) {
-          effectivePurgeMm3 = Math.max(45, effectivePurgeMm3 - flush.retractBeforeCutMm * 5.2);
-        }
-
-        // Calibration override for IFS flush ladder
-        if (calibModel?.calibrationMeta?.type === 'ifs_flush') {
-          const meta = calibModel.calibrationMeta;
-          const bandIdx = Math.max(0, Math.floor(Math.max(0, z - 2.0) / meta.bandHeightMm));
-          effectivePurgeMm3 = Math.min(meta.endValue, meta.startValue + bandIdx * meta.stepValue);
-        }
-
-        purgeVolumeMm3 += effectivePurgeMm3;
-        baselineStockPurgeMm3 += AD5X_SPECS.defaultStockFlushPerSwapMm3;
-
-        const purgeFilMm = effectivePurgeMm3 / FILAMENT_AREA_MM2;
-        perSlotFilamentMm[neededSlot] += purgeFilMm;
-        estimatedTimeSeconds +=
-          firmwareMode === 'zmod_quickswap' && flush.quickswapParallel
-            ? AD5X_SPECS.quickswapTimeSec
-            : AD5X_SPECS.stockSwapTimeSec;
-
-        gcodeLines.push(`; --- IFS FILAMENT CHANGE: Canal ${activeSlot + 1} (T${activeSlot}) -> Canal ${neededSlot + 1} (T${neededSlot}) ---`);
-        if (firmwareMode === 'stock') {
-          // Stock AD5X firmware requires 0mm retraction on material change + 1mm parking
-          if (flush.earlyNozzlePark) {
-            gcodeLines.push(`G1 Z${Math.min(AD5X_SPECS.bedZ, z + 2.0).toFixed(3)} F3000 ; Elevacao preventiva anti-bolha`);
-            gcodeLines.push('G1 X15 Y215 F24000 ; Park no cortador/calha traseira');
-          }
-          gcodeLines.push(`M104 S${slotCfg.nozzleTemp} ; Temperatura do canal ${neededSlot + 1}`);
-          gcodeLines.push(`T${neededSlot} ; Troca automatica IFS Stock (retract_toolchange=0mm, park=1mm)`);
-          gcodeLines.push(`; Purga estimada: ${Math.round(effectivePurgeMm3)} mm3 (${purgeFilMm.toFixed(1)}mm filamento)`);
-        } else {
-          gcodeLines.push(`M104 S${slotCfg.nozzleTemp}`);
-          gcodeLines.push(`SET_PRESSURE_ADVANCE ADVANCE=${slotCfg.pressureAdvance.toFixed(4)}`);
-          gcodeLines.push(
-            `BAMBORCA_EARLY_PARK_SWAP TOOL=${neededSlot} ; QuickSwap-5X + Retract-Before-Cut (${flush.retractBeforeCutMm}mm)`
-          );
-          gcodeLines.push(
-            `G1 E${Math.max(12, purgeFilMm * 0.45).toFixed(2)} F420 ; Purga otimizada na calha (${Math.round(effectivePurgeMm3)} mm3)`
-          );
-        }
-        gcodeLines.push(`G1 Z${z.toFixed(3)} F6000`);
-        activeSlot = neededSlot;
-      }
-
-      const outerSpeed = Math.min(
-        AD5X_SPECS.maxPrintSpeed,
-        (li === 0 ? 50 : process.outerWallSpeed) * speedMultiplier * (process.overhangSlowdown && li > 2 ? 0.92 : 1.0)
-      );
-      const innerSpeed = Math.min(AD5X_SPECS.maxPrintSpeed, (li === 0 ? 70 : process.innerWallSpeed) * speedMultiplier);
-      const infillSpeed = Math.min(AD5X_SPECS.maxPrintSpeed, (li === 0 ? 80 : process.sparseInfillSpeed) * speedMultiplier);
-
-      // Outer Wall
+      // Group contour segments by resolved IFS slot (activeSlot first to minimize filament swaps!)
+      const colorGroups = new Map<0 | 1 | 2 | 3, Seg2D[]>();
       for (const seg of contour) {
-        const len = segmentLength(seg);
-        const e = calcExtrusionMm(len, process.lineWidth, lh, slotCfg.flowRatio * flowMultiplier);
-        layerSegments.push({
-          ...seg,
-          z,
-          lineType: 'outer_wall',
-          slotIndex: neededSlot,
-          speedMmS: outerSpeed,
-          extrusionMm: e,
-        });
-        modelFilamentMm += e;
-        perSlotFilamentMm[neededSlot] += e;
-        estimatedTimeSeconds += len / Math.max(10, outerSpeed);
+        const s = seg.slotIndex ?? fallbackSlot;
+        let grp = colorGroups.get(s);
+        if (!grp) {
+          grp = [];
+          colorGroups.set(s, grp);
+        }
+        grp.push(seg);
       }
 
-      // Inner Walls
-      const innerCount = Math.max(0, Math.min(5, process.wallLoops - 1));
-      for (let w = 1; w <= innerCount; w++) {
-        const innerLoop = generateInsetWall(contour, w * process.lineWidth * 1.05);
-        for (const seg of innerLoop) {
+      const orderedSlots = Array.from(colorGroups.keys()).sort((a, b) => {
+        if (a === activeSlot) return -1;
+        if (b === activeSlot) return 1;
+        return (colorGroups.get(b)?.length ?? 0) - (colorGroups.get(a)?.length ?? 0);
+      });
+
+      let dominantSlot = orderedSlots[0];
+      let dominantCount = -1;
+      for (const s of orderedSlots) {
+        const cnt = colorGroups.get(s)?.length ?? 0;
+        if (cnt > dominantCount) {
+          dominantCount = cnt;
+          dominantSlot = s;
+        }
+      }
+
+      const layerSegStartIdx = layerSegments.length;
+
+      for (const neededSlot of orderedSlots) {
+        const groupContour = colorGroups.get(neededSlot) ?? [];
+        if (groupContour.length === 0) continue;
+
+        const slotCfg = slots[neededSlot] ?? slots[0];
+        usedSlotSet.add(neededSlot);
+        layerSlotSet.add(neededSlot);
+
+        // Handle IFS Automatic Filament Change!
+        if (neededSlot !== activeSlot) {
+          filamentChanges++;
+          const rawMatrixVol = flush.matrix[activeSlot]?.[neededSlot] ?? 240;
+          let effectivePurgeMm3 = rawMatrixVol * flush.multiplier;
+
+          // Apply AD5X Anti-Poop savings
+          if (flush.flushIntoInfill) effectivePurgeMm3 *= 0.72;
+          if (flush.flushIntoSupport && process.enableSupport) effectivePurgeMm3 *= 0.85;
+          if (flush.flushIntoObject) effectivePurgeMm3 *= 0.82;
+          if (firmwareMode === 'zmod_quickswap' && flush.retractBeforeCutMm > 0) {
+            effectivePurgeMm3 = Math.max(45, effectivePurgeMm3 - flush.retractBeforeCutMm * 5.2);
+          }
+
+          // Calibration override for IFS flush ladder
+          if (calibModel?.calibrationMeta?.type === 'ifs_flush') {
+            const meta = calibModel.calibrationMeta;
+            const bandIdx = Math.max(0, Math.floor(Math.max(0, z - 2.0) / meta.bandHeightMm));
+            effectivePurgeMm3 = Math.min(meta.endValue, meta.startValue + bandIdx * meta.stepValue);
+          }
+
+          purgeVolumeMm3 += effectivePurgeMm3;
+          baselineStockPurgeMm3 += AD5X_SPECS.defaultStockFlushPerSwapMm3;
+
+          const purgeFilMm = effectivePurgeMm3 / FILAMENT_AREA_MM2;
+          perSlotFilamentMm[neededSlot] += purgeFilMm;
+          estimatedTimeSeconds +=
+            firmwareMode === 'zmod_quickswap' && flush.quickswapParallel
+              ? AD5X_SPECS.quickswapTimeSec
+              : AD5X_SPECS.stockSwapTimeSec;
+
+          gcodeLines.push(`; --- IFS FILAMENT CHANGE: Canal ${activeSlot + 1} (T${activeSlot}) -> Canal ${neededSlot + 1} (T${neededSlot}) ---`);
+          if (firmwareMode === 'stock') {
+            if (flush.earlyNozzlePark) {
+              gcodeLines.push(`G1 Z${Math.min(AD5X_SPECS.bedZ, z + 2.0).toFixed(3)} F3000 ; Elevacao preventiva anti-bolha`);
+              gcodeLines.push('G1 X15 Y215 F24000 ; Park no cortador/calha traseira');
+            }
+            gcodeLines.push(`M104 S${slotCfg.nozzleTemp} ; Temperatura do canal ${neededSlot + 1}`);
+            gcodeLines.push(`T${neededSlot} ; Troca automatica IFS Stock (retract_toolchange=0mm, park=1mm)`);
+            gcodeLines.push(`; Purga estimada: ${Math.round(effectivePurgeMm3)} mm3 (${purgeFilMm.toFixed(1)}mm filamento)`);
+          } else {
+            gcodeLines.push(`M104 S${slotCfg.nozzleTemp}`);
+            gcodeLines.push(`SET_PRESSURE_ADVANCE ADVANCE=${slotCfg.pressureAdvance.toFixed(4)}`);
+            gcodeLines.push(
+              `BAMBORCA_EARLY_PARK_SWAP TOOL=${neededSlot} ; QuickSwap-5X + Retract-Before-Cut (${flush.retractBeforeCutMm}mm)`
+            );
+            gcodeLines.push(
+              `G1 E${Math.max(12, purgeFilMm * 0.45).toFixed(2)} F420 ; Purga otimizada na calha (${Math.round(effectivePurgeMm3)} mm3)`
+            );
+          }
+          gcodeLines.push(`G1 Z${z.toFixed(3)} F6000`);
+          activeSlot = neededSlot;
+        }
+
+        const outerSpeed = Math.min(
+          AD5X_SPECS.maxPrintSpeed,
+          (li === 0 ? 50 : process.outerWallSpeed) * speedMultiplier * (process.overhangSlowdown && li > 2 ? 0.92 : 1.0)
+        );
+        const innerSpeed = Math.min(AD5X_SPECS.maxPrintSpeed, (li === 0 ? 70 : process.innerWallSpeed) * speedMultiplier);
+        const infillSpeed = Math.min(AD5X_SPECS.maxPrintSpeed, (li === 0 ? 80 : process.sparseInfillSpeed) * speedMultiplier);
+
+        // Outer Wall for this color group
+        for (const seg of groupContour) {
           const len = segmentLength(seg);
           const e = calcExtrusionMm(len, process.lineWidth, lh, slotCfg.flowRatio * flowMultiplier);
           layerSegments.push({
-            ...seg,
+            x1: seg.x1,
+            y1: seg.y1,
+            x2: seg.x2,
+            y2: seg.y2,
             z,
-            lineType: 'inner_wall',
+            lineType: 'outer_wall',
             slotIndex: neededSlot,
-            speedMmS: innerSpeed,
+            speedMmS: outerSpeed,
             extrusionMm: e,
           });
           modelFilamentMm += e;
           perSlotFilamentMm[neededSlot] += e;
-          estimatedTimeSeconds += len / Math.max(10, innerSpeed);
+          estimatedTimeSeconds += len / Math.max(10, outerSpeed);
         }
-      }
 
-      // Solid Top/Bottom or Sparse Infill
-      const isBottom = li < process.bottomShellLayers;
-      const isTop = li >= layerZs.length - process.topShellLayers;
-      const isSolid = isBottom || isTop;
-      const wallInset = process.wallLoops * process.lineWidth * 0.95;
+        // Emit inner walls + solid/sparse infill once per model using the full contour on the dominant color
+        if (neededSlot === dominantSlot) {
+          const innerCount = Math.max(0, Math.min(5, process.wallLoops - 1));
+          for (let w = 1; w <= innerCount; w++) {
+            const innerLoop = generateInsetWall(contour, w * process.lineWidth * 1.05);
+            for (const seg of innerLoop) {
+              const len = segmentLength(seg);
+              const e = calcExtrusionMm(len, process.lineWidth, lh, slotCfg.flowRatio * flowMultiplier);
+              layerSegments.push({
+                x1: seg.x1,
+                y1: seg.y1,
+                x2: seg.x2,
+                y2: seg.y2,
+                z,
+                lineType: 'inner_wall',
+                slotIndex: neededSlot,
+                speedMmS: innerSpeed,
+                extrusionMm: e,
+              });
+              modelFilamentMm += e;
+              perSlotFilamentMm[neededSlot] += e;
+              estimatedTimeSeconds += len / Math.max(10, innerSpeed);
+            }
+          }
 
-      if (isSolid) {
-        const angle = li % 2 === 0 ? Math.PI / 4 : -Math.PI / 4;
-        const solidSegs = generateClippedInfill(contour, process.lineWidth * 1.45, angle, false, wallInset);
-        for (const seg of solidSegs) {
-          const len = segmentLength(seg);
-          const e = calcExtrusionMm(len, process.lineWidth, lh, slotCfg.flowRatio * flowMultiplier);
-          layerSegments.push({
-            ...seg,
-            z,
-            lineType: 'top_bottom',
-            slotIndex: neededSlot,
-            speedMmS: innerSpeed,
-            extrusionMm: e,
-          });
-          modelFilamentMm += e;
-          perSlotFilamentMm[neededSlot] += e;
-          estimatedTimeSeconds += len / Math.max(10, innerSpeed);
-        }
-      } else if (process.sparseInfillDensity > 0) {
-        const spacing = Math.max(1.4, (process.lineWidth * 100) / Math.max(5, process.sparseInfillDensity));
-        const isGyroid = process.sparseInfillPattern === 'gyroid';
-        const angles =
-          process.sparseInfillPattern === 'grid'
-            ? [Math.PI / 4, -Math.PI / 4]
-            : process.sparseInfillPattern === 'triangles'
-              ? [0, Math.PI / 3, -Math.PI / 3]
-              : [li % 2 === 0 ? Math.PI / 4 : -Math.PI / 4];
+          const isBottom = li < process.bottomShellLayers;
+          const isTop = li >= layerZs.length - process.topShellLayers;
+          const isSolid = isBottom || isTop;
+          const wallInset = process.wallLoops * process.lineWidth * 0.95;
 
-        for (const a of angles) {
-          const infSegs = generateClippedInfill(
-            contour,
-            angles.length > 1 ? spacing * 1.45 : spacing,
-            a,
-            isGyroid,
-            wallInset
-          );
-          for (const seg of infSegs) {
-            const len = segmentLength(seg);
-            const e = calcExtrusionMm(len, process.lineWidth, lh, slotCfg.flowRatio * flowMultiplier);
-            layerSegments.push({
-              ...seg,
-              z,
-              lineType: 'infill',
-              slotIndex: neededSlot,
-              speedMmS: infillSpeed,
-              extrusionMm: e,
-            });
-            modelFilamentMm += e;
-            perSlotFilamentMm[neededSlot] += e;
-            estimatedTimeSeconds += len / Math.max(10, infillSpeed);
+          if (isSolid) {
+            const angle = li % 2 === 0 ? Math.PI / 4 : -Math.PI / 4;
+            const solidSegs = generateClippedInfill(contour, process.lineWidth * 1.45, angle, false, wallInset);
+            for (const seg of solidSegs) {
+              const len = segmentLength(seg);
+              const e = calcExtrusionMm(len, process.lineWidth, lh, slotCfg.flowRatio * flowMultiplier);
+              layerSegments.push({
+                x1: seg.x1,
+                y1: seg.y1,
+                x2: seg.x2,
+                y2: seg.y2,
+                z,
+                lineType: 'top_bottom',
+                slotIndex: neededSlot,
+                speedMmS: innerSpeed,
+                extrusionMm: e,
+              });
+              modelFilamentMm += e;
+              perSlotFilamentMm[neededSlot] += e;
+              estimatedTimeSeconds += len / Math.max(10, innerSpeed);
+            }
+          } else if (process.sparseInfillDensity > 0) {
+            const spacing = Math.max(1.4, (process.lineWidth * 100) / Math.max(5, process.sparseInfillDensity));
+            const isGyroid = process.sparseInfillPattern === 'gyroid';
+            const angles =
+              process.sparseInfillPattern === 'grid'
+                ? [Math.PI / 4, -Math.PI / 4]
+                : process.sparseInfillPattern === 'triangles'
+                  ? [0, Math.PI / 3, -Math.PI / 3]
+                  : [li % 2 === 0 ? Math.PI / 4 : -Math.PI / 4];
+
+            for (const a of angles) {
+              const infSegs = generateClippedInfill(
+                contour,
+                angles.length > 1 ? spacing * 1.45 : spacing,
+                a,
+                isGyroid,
+                wallInset
+              );
+              for (const seg of infSegs) {
+                const len = segmentLength(seg);
+                const e = calcExtrusionMm(len, process.lineWidth, lh, slotCfg.flowRatio * flowMultiplier);
+                layerSegments.push({
+                  x1: seg.x1,
+                  y1: seg.y1,
+                  x2: seg.x2,
+                  y2: seg.y2,
+                  z,
+                  lineType: 'infill',
+                  slotIndex: neededSlot,
+                  speedMmS: infillSpeed,
+                  extrusionMm: e,
+                });
+                modelFilamentMm += e;
+                perSlotFilamentMm[neededSlot] += e;
+                estimatedTimeSeconds += len / Math.max(10, infillSpeed);
+              }
+            }
           }
         }
       }
 
-      // Emit concise real G-code moves for this layer (sample dense segments safely for memory)
-      if (layerSegments.length > 0) {
+      // Emit concise real G-code moves only for segments added by this model
+      if (layerSegments.length > layerSegStartIdx) {
+        const slotCfg = slots[activeSlot] ?? slots[0];
         let emitted = 0;
-        for (const seg of layerSegments) {
+        for (let si = layerSegStartIdx; si < layerSegments.length; si++) {
           if (emitted > 260) break;
+          const seg = layerSegments[si];
           if (Math.hypot(seg.x1 - lastHeadX, seg.y1 - lastHeadY) > 1.2) {
             if (activeRetractLen > 0) {
               gcodeLines.push(`G1 E-${activeRetractLen.toFixed(2)} F${Math.round(slotCfg.retractionSpeed * 60)}`);

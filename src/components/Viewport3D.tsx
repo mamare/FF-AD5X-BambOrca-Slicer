@@ -12,11 +12,13 @@ import {
   Paintbrush,
   Pause,
   Play,
+  Redo2,
   RotateCw,
   Scissors,
   Sparkles,
   SquareDashedBottom,
   Trash2,
+  Undo2,
 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { useEffect, useRef, useState } from 'react';
@@ -58,6 +60,10 @@ interface Viewport3DProps {
   colorViewMode?: 'real_colors' | 'ifs_slots';
   autoSegmentOpen?: boolean;
   onToggleAutoSegment?: () => void;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
   children?: ReactNode;
 }
 
@@ -73,6 +79,36 @@ const LINE_TYPE_COLORS: Record<LineType, number> = {
 };
 
 type PrepareTool = 'none' | 'move' | 'rotate' | 'scale' | 'lay_on_face' | 'cut' | 'paint';
+
+/** Computes the exact lowest Z coordinate after applying rotation (deg) and scale, so meshes land flush on Z=0. */
+function computeRotatedMinZ(
+  geometry: THREE.BufferGeometry,
+  rotationDeg: [number, number, number],
+  scale: [number, number, number]
+): number {
+  const posAttr = geometry.attributes.position;
+  if (!posAttr || posAttr.count === 0) return 0;
+  const quat = new THREE.Quaternion().setFromEuler(
+    new THREE.Euler(
+      THREE.MathUtils.degToRad(rotationDeg[0]),
+      THREE.MathUtils.degToRad(rotationDeg[1]),
+      THREE.MathUtils.degToRad(rotationDeg[2]),
+      'XYZ'
+    )
+  );
+  const mat = new THREE.Matrix4().compose(
+    new THREE.Vector3(0, 0, 0),
+    quat,
+    new THREE.Vector3(scale[0], scale[1], scale[2])
+  );
+  const v = new THREE.Vector3();
+  let minZ = Infinity;
+  for (let i = 0; i < posAttr.count; i++) {
+    v.fromBufferAttribute(posAttr, i).applyMatrix4(mat);
+    if (v.z < minZ) minZ = v.z;
+  }
+  return Number.isFinite(minZ) ? minZ : 0;
+}
 
 function createAD5XBedTexture(): THREE.CanvasTexture {
   const size = 1024;
@@ -263,6 +299,10 @@ export function Viewport3D({
   colorViewMode = 'real_colors',
   autoSegmentOpen = false,
   onToggleAutoSegment,
+  canUndo = false,
+  canRedo = false,
+  onUndo,
+  onRedo,
   children,
 }: Viewport3DProps) {
   const mountRef = useRef<HTMLDivElement>(null);
@@ -273,6 +313,12 @@ export function Viewport3D({
   const toolpathGroupRef = useRef<THREE.Group | null>(null);
   const towerMeshRef = useRef<THREE.Mesh | null>(null);
   const cutPlaneRef = useRef<THREE.Mesh | null>(null);
+  const isDraggingGizmoRef = useRef(false);
+  const lastGizmoDragEndRef = useRef(0);
+  const isPaintingStrokeRef = useRef(false);
+  const strokeModelIdRef = useRef<string | null>(null);
+  const strokeFaceMapRef = useRef<Record<number, 0 | 1 | 2 | 3> | null>(null);
+  const lastStrokeTimeRef = useRef(0);
 
   const [showSampleMenu, setShowSampleMenu] = useState(false);
   const [activeTool, setActiveTool] = useState<PrepareTool>('none');
@@ -290,8 +336,9 @@ export function Viewport3D({
 
   const selectedModel = models.find((m) => m.id === selectedModelId) ?? null;
 
-  // Keep latest values in refs for Three.js pointer & gizmo callbacks
+  // Keep latest values in refs for Three.js pointer, gizmo & keyboard shortcut callbacks
   const latestRef = useRef({
+    mode,
     activeTool,
     paintMode,
     paintSlot,
@@ -300,8 +347,16 @@ export function Viewport3D({
     selectedModelId,
     onSelectModel,
     onUpdateModel,
+    onAutoArrange,
+    onDeleteModel,
+    onDuplicateModel,
+    canUndo,
+    canRedo,
+    onUndo,
+    onRedo,
   });
   latestRef.current = {
+    mode,
     activeTool,
     paintMode,
     paintSlot,
@@ -310,6 +365,13 @@ export function Viewport3D({
     selectedModelId,
     onSelectModel,
     onUpdateModel,
+    onAutoArrange,
+    onDeleteModel,
+    onDuplicateModel,
+    canUndo,
+    canRedo,
+    onUndo,
+    onRedo,
   };
 
   // Initialize Three.js WebGL Studio Scene + Interactive TransformControls Gizmo once
@@ -326,20 +388,20 @@ export function Viewport3D({
       1,
       2500
     );
-    camera.position.set(175, 165, 225);
+    camera.position.set(195, 185, 245);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.shadowMap.enabled = true;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     container.appendChild(renderer.domElement);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
-    controls.target.set(0, 22, 0);
+    controls.target.set(0, 32, 0);
     controls.maxPolarAngle = Math.PI * 0.495;
     controls.minDistance = 45;
     controls.maxDistance = 680;
@@ -354,8 +416,11 @@ export function Viewport3D({
     transformRef.current = transform;
 
     transform.addEventListener('dragging-changed', (ev) => {
-      controls.enabled = !ev.value;
-      if (!ev.value && transform.object) {
+      const dragging = Boolean(ev.value);
+      isDraggingGizmoRef.current = dragging;
+      if (!dragging) lastGizmoDragEndRef.current = performance.now();
+      controls.enabled = !dragging;
+      if (!dragging && transform.object) {
         const obj = transform.object;
         const mid = String(obj.userData.modelId || '');
         if (mid) {
@@ -467,18 +532,87 @@ export function Viewport3D({
     let downX = 0;
     let downY = 0;
 
-    const onPointerDown = (e: PointerEvent) => {
-      downX = e.clientX;
-      downY = e.clientY;
-    };
-
-    const onPointerUp = (e: PointerEvent) => {
-      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) return;
+    const castModels = (e: PointerEvent) => {
       const rect = renderer.domElement.getBoundingClientRect();
       pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
-      const hits = raycaster.intersectObjects(modelsGroup.children, false);
+      return raycaster.intersectObjects(modelsGroup.children, false);
+    };
+
+    const paintStrokeAtEvent = (e: PointerEvent, force = false) => {
+      const cur = latestRef.current;
+      if (cur.mode !== 'prepare' || cur.activeTool !== 'paint' || cur.paintMode !== 'sphere_brush') {
+        return false;
+      }
+      const now = performance.now();
+      if (!force && now - lastStrokeTimeRef.current < 45) return true;
+      const hits = castModels(e);
+      if (hits.length === 0) return false;
+      const hit = hits[0];
+      const mid = String(hit.object.userData.modelId || '');
+      const model = cur.models.find((m) => m.id === mid);
+      if (!model) return false;
+
+      const baseMap =
+        strokeModelIdRef.current === mid && strokeFaceMapRef.current
+          ? strokeFaceMapRef.current
+          : model.faceSlotMap;
+      const localHit = hit.object.worldToLocal(hit.point.clone());
+      const nextMap = paintSphericalBrush(
+        { ...model, faceSlotMap: baseMap },
+        localHit,
+        cur.brushRadiusMm,
+        cur.paintSlot
+      );
+      strokeModelIdRef.current = mid;
+      strokeFaceMapRef.current = nextMap;
+      lastStrokeTimeRef.current = now;
+      cur.onUpdateModel(mid, { faceSlotMap: nextMap });
+      return true;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      downX = e.clientX;
+      downY = e.clientY;
+      const cur = latestRef.current;
+      if (
+        e.button === 0 &&
+        cur.mode === 'prepare' &&
+        cur.activeTool === 'paint' &&
+        cur.paintMode === 'sphere_brush' &&
+        !isDraggingGizmoRef.current
+      ) {
+        const hitPainted = paintStrokeAtEvent(e, true);
+        if (hitPainted) {
+          isPaintingStrokeRef.current = true;
+        }
+      }
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (!isPaintingStrokeRef.current) return;
+      paintStrokeAtEvent(e, false);
+    };
+
+    const onPointerLeave = () => {
+      isPaintingStrokeRef.current = false;
+      strokeModelIdRef.current = null;
+      strokeFaceMapRef.current = null;
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (isPaintingStrokeRef.current) {
+        isPaintingStrokeRef.current = false;
+        strokeModelIdRef.current = null;
+        strokeFaceMapRef.current = null;
+        return;
+      }
+      if (isDraggingGizmoRef.current || performance.now() - lastGizmoDragEndRef.current < 120) {
+        return;
+      }
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) return;
+      const hits = castModels(e);
       if (hits.length === 0) return;
 
       const hit = hits[0];
@@ -489,7 +623,7 @@ export function Viewport3D({
       const model = cur.models.find((m) => m.id === mid);
       if (!model) return;
 
-      // 1) Lay on Face: align clicked face normal to -Z (down onto PEI bed)
+      // 1) Lay on Face: align clicked face normal to -Z (down onto PEI bed) and land flush at Z=0
       if (cur.activeTool === 'lay_on_face' && hit.face) {
         const localNormal = hit.face.normal.clone().normalize();
         const curEuler = new THREE.Euler(
@@ -504,18 +638,20 @@ export function Viewport3D({
         const deltaQuat = new THREE.Quaternion().setFromUnitVectors(worldNormal, downVec);
         const finalQuat = deltaQuat.multiply(curQuat);
         const finalEuler = new THREE.Euler().setFromQuaternion(finalQuat, 'XYZ');
+        const nextRot: [number, number, number] = [
+          Math.round(THREE.MathUtils.radToDeg(finalEuler.x)),
+          Math.round(THREE.MathUtils.radToDeg(finalEuler.y)),
+          Math.round(THREE.MathUtils.radToDeg(finalEuler.z)),
+        ];
+        const minZ = computeRotatedMinZ(model.geometry, nextRot, model.scale);
         cur.onUpdateModel(mid, {
-          rotation: [
-            Math.round(THREE.MathUtils.radToDeg(finalEuler.x)),
-            Math.round(THREE.MathUtils.radToDeg(finalEuler.y)),
-            Math.round(THREE.MathUtils.radToDeg(finalEuler.z)),
-          ],
-          position: [model.position[0], model.position[1], 0],
+          rotation: nextRot,
+          position: [model.position[0], model.position[1], Number((-minZ).toFixed(2))],
         });
         return;
       }
 
-      // 2a) 3D Spherical Fine-Adjustment Brush!
+      // 2a) 3D Spherical Fine-Adjustment Brush (single-click fallback)
       if (cur.activeTool === 'paint' && cur.paintMode === 'sphere_brush' && hit.object) {
         const localHit = hit.object.worldToLocal(hit.point.clone());
         const nextMap = paintSphericalBrush(model, localHit, cur.brushRadiusMm, cur.paintSlot);
@@ -555,12 +691,11 @@ export function Viewport3D({
         const n = new THREE.Vector3();
         const clickedCenter = new THREE.Vector3();
         const ci0 = hit.faceIndex * 3;
-        clickedCenter
-          .set(
-            (posAttr.getX(ci0) + posAttr.getX(ci0 + 1) + posAttr.getX(ci0 + 2)) / 3,
-            (posAttr.getY(ci0) + posAttr.getY(ci0 + 1) + posAttr.getY(ci0 + 2)) / 3,
-            (posAttr.getZ(ci0) + posAttr.getZ(ci0 + 1) + posAttr.getZ(ci0 + 2)) / 3
-          );
+        clickedCenter.set(
+          (posAttr.getX(ci0) + posAttr.getX(ci0 + 1) + posAttr.getX(ci0 + 2)) / 3,
+          (posAttr.getY(ci0) + posAttr.getY(ci0 + 1) + posAttr.getY(ci0 + 2)) / 3,
+          (posAttr.getZ(ci0) + posAttr.getZ(ci0 + 1) + posAttr.getZ(ci0 + 2)) / 3
+        );
 
         for (let t = 0; t < triCount; t++) {
           const i0 = t * 3;
@@ -588,7 +723,9 @@ export function Viewport3D({
     };
 
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointermove', onPointerMove);
     renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('pointerleave', onPointerLeave);
 
     const resizeObserver = new ResizeObserver(() => {
       if (!container) return;
@@ -612,7 +749,9 @@ export function Viewport3D({
       cancelAnimationFrame(animId);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('pointerleave', onPointerLeave);
       transform.detach();
       transform.dispose();
       controls.dispose();
@@ -621,6 +760,110 @@ export function Viewport3D({
         container.removeChild(renderer.domElement);
       }
     };
+  }, []);
+
+  // Reassign OrbitControls mouse buttons so left-drag paints smoothly in sphere_brush mode
+  useEffect(() => {
+    const controls = controlsRef.current;
+    if (!controls) return;
+    if (mode === 'prepare' && activeTool === 'paint' && paintMode === 'sphere_brush') {
+      controls.mouseButtons = {
+        LEFT: undefined as unknown as THREE.MOUSE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.ROTATE,
+      };
+    } else {
+      controls.mouseButtons = {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      };
+    }
+    return () => {
+      controls.mouseButtons = {
+        LEFT: THREE.MOUSE.ROTATE,
+        MIDDLE: THREE.MOUSE.DOLLY,
+        RIGHT: THREE.MOUSE.PAN,
+      };
+    };
+  }, [mode, activeTool, paintMode]);
+
+  // OrcaSlicer-compatible keyboard shortcuts in Prepare mode
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const cur = latestRef.current;
+      if (cur.mode !== 'prepare') return;
+
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      if (mod && key === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) cur.onRedo?.();
+        else cur.onUndo?.();
+        return;
+      }
+      if (mod && key === 'y') {
+        e.preventDefault();
+        cur.onRedo?.();
+        return;
+      }
+      if (mod && key === 'd') {
+        const sel = cur.models.find((m) => m.id === cur.selectedModelId);
+        if (sel) {
+          e.preventDefault();
+          cur.onDuplicateModel(sel.id);
+        }
+        return;
+      }
+      if (mod || e.altKey) return;
+
+      if (e.key === 'Escape') {
+        setActiveTool('none');
+        return;
+      }
+      if (cur.activeTool === 'paint' && ['1', '2', '3', '4'].includes(e.key)) {
+        setPaintSlot((Number(e.key) - 1) as 0 | 1 | 2 | 3);
+        return;
+      }
+
+      const sel = cur.models.find((m) => m.id === cur.selectedModelId);
+      if (key === 'a') {
+        if (cur.models.length > 0) cur.onAutoArrange();
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && sel) {
+        e.preventDefault();
+        cur.onDeleteModel(sel.id);
+        return;
+      }
+      if (!sel) return;
+
+      if (key === 't') setActiveTool((prev) => (prev === 'move' ? 'none' : 'move'));
+      else if (key === 'r') setActiveTool((prev) => (prev === 'rotate' ? 'none' : 'rotate'));
+      else if (key === 's') setActiveTool((prev) => (prev === 'scale' ? 'none' : 'scale'));
+      else if (key === 'f') setActiveTool((prev) => (prev === 'lay_on_face' ? 'none' : 'lay_on_face'));
+      else if (key === 'c') {
+        setCutZ(Number(((sel.dimensions[2] * sel.scale[2]) / 2).toFixed(1)));
+        setActiveTool((prev) => (prev === 'cut' ? 'none' : 'cut'));
+      } else if (key === 'n') {
+        setActiveTool((prev) => (prev === 'paint' ? 'none' : 'paint'));
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   // Sync 3D models, TransformControls gizmo attachment, and Z-Cut Plane
@@ -796,8 +1039,8 @@ export function Viewport3D({
     const cam = cameraRef.current;
     const ctrl = controlsRef.current;
     if (!cam || !ctrl) return;
-    ctrl.target.set(0, 18, 0);
-    if (preset === 'iso') cam.position.set(175, 165, 225);
+    ctrl.target.set(0, 32, 0);
+    if (preset === 'iso') cam.position.set(195, 185, 245);
     if (preset === 'top') cam.position.set(0, 320, 0.1);
     if (preset === 'front') cam.position.set(0, 55, 270);
     if (preset === 'right') cam.position.set(270, 55, 0);
@@ -886,19 +1129,42 @@ export function Viewport3D({
 
           {mode === 'prepare' && (
             <>
+              {(onUndo || onRedo) && (
+                <>
+                  <button
+                    disabled={!canUndo}
+                    title="Desfazer [Ctrl+Z]"
+                    onClick={onUndo}
+                    className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
+                  >
+                    <Undo2 className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    disabled={!canRedo}
+                    title="Refazer [Ctrl+Y]"
+                    onClick={onRedo}
+                    className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
+                  >
+                    <Redo2 className="w-3.5 h-3.5" />
+                  </button>
+                  <div className="w-px h-5 bg-[#313642] mx-0.5" />
+                </>
+              )}
+
               {[
-                { id: 'move' as const, label: 'Mover', icon: Move, title: 'Mover (Gizmo 3D + valores)' },
-                { id: 'rotate' as const, label: 'Girar', icon: RotateCw, title: 'Rotacionar (Gizmo 3D + graus)' },
-                { id: 'scale' as const, label: 'Escala', icon: Maximize2, title: 'Escalar (Gizmo 3D + %)' },
-                { id: 'lay_on_face' as const, label: 'Deitar Face', icon: SquareDashedBottom, title: 'Clique numa face da peça para deitá-la na mesa' },
-                { id: 'cut' as const, label: 'Cortar Z', icon: Scissors, title: 'Dividir peça horizontalmente em Base + Topo' },
-                { id: 'paint' as const, label: 'Pintura IFS', icon: Paintbrush, title: 'Pintar faces 3D ou faixas de altura (4 cores IFS)' },
+                { id: 'move' as const, label: 'Mover', icon: Move, title: 'Mover [T] (Gizmo 3D + valores)' },
+                { id: 'rotate' as const, label: 'Girar', icon: RotateCw, title: 'Girar [R] (Gizmo 3D + graus)' },
+                { id: 'scale' as const, label: 'Escala', icon: Maximize2, title: 'Escala [S] (Gizmo 3D + % / Altura mm)' },
+                { id: 'lay_on_face' as const, label: 'Deitar Face', icon: SquareDashedBottom, title: 'Deitar Face [F] — clique numa face para apoiar na mesa' },
+                { id: 'cut' as const, label: 'Cortar Z', icon: Scissors, title: 'Cortar Z [C] — dividir peça em Base + Topo' },
+                { id: 'paint' as const, label: 'Pintura IFS', icon: Paintbrush, title: 'Pintura IFS [N] — pincel 3D, região IA, balde ou faixa Z' },
               ].map((tool) => {
                 const Icon = tool.icon;
                 const isAct = activeTool === tool.id;
                 return (
                   <button
                     key={tool.id}
+                    data-tool={tool.id}
                     disabled={!selectedModel}
                     title={tool.title}
                     onClick={() => {
@@ -923,8 +1189,9 @@ export function Viewport3D({
 
               {onToggleAutoSegment && (
                 <button
+                  id="btn-auto-segment"
                   onClick={onToggleAutoSegment}
-                  title="Auto-Segmentar 3D por IA / GLB / Foto de Referência + Multi-Partes (N-Cores)"
+                  title="Assistente Multicor / Auto-Segmentar IA / Foto de Referência (N-Cores)"
                   className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                     autoSegmentOpen
                       ? 'bg-[#00b36b] text-[#0c1410]'
@@ -938,7 +1205,7 @@ export function Viewport3D({
 
               <button
                 disabled={models.length === 0}
-                title="Auto-Organizar todos os objetos na mesa 220×220"
+                title="Auto-Organizar todos os objetos na mesa 220×220 [A]"
                 onClick={onAutoArrange}
                 className="p-1.5 rounded text-[#38bdf8] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
               >
@@ -955,19 +1222,28 @@ export function Viewport3D({
               <button
                 disabled={!selectedModel}
                 title="Apoiar na mesa (Z=0)"
-                onClick={() =>
-                  selectedModel &&
+                onClick={() => {
+                  if (!selectedModel) return;
+                  const minZ = computeRotatedMinZ(
+                    selectedModel.geometry,
+                    selectedModel.rotation,
+                    selectedModel.scale
+                  );
                   onUpdateModel(selectedModel.id, {
-                    position: [selectedModel.position[0], selectedModel.position[1], 0],
-                  })
-                }
+                    position: [
+                      selectedModel.position[0],
+                      selectedModel.position[1],
+                      Number((-minZ).toFixed(2)),
+                    ],
+                  });
+                }}
                 className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
               >
                 <ArrowDownToLine className="w-3.5 h-3.5" />
               </button>
               <button
                 disabled={!selectedModel}
-                title="Duplicar objeto"
+                title="Duplicar objeto [Ctrl+D]"
                 onClick={() => selectedModel && onDuplicateModel(selectedModel.id)}
                 className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
               >
@@ -975,7 +1251,7 @@ export function Viewport3D({
               </button>
               <button
                 disabled={!selectedModel}
-                title="Remover objeto"
+                title="Remover objeto [Delete]"
                 onClick={() => selectedModel && onDeleteModel(selectedModel.id)}
                 className="p-1.5 rounded text-[#f87171] hover:bg-[#ef4444]/15 disabled:opacity-35 cursor-pointer"
               >
@@ -1010,7 +1286,10 @@ export function Viewport3D({
 
         {/* Floating Tool Contextual Bar (stacked directly under top toolbar) */}
         {mode === 'prepare' && selectedModel && activeTool !== 'none' && (
-          <div className="pointer-events-auto bg-[#1e2127]/95 backdrop-blur-md border border-[#353b48] rounded-lg px-3 py-2 shadow-2xl max-w-full">
+          <div
+            data-context-bar={activeTool}
+            className="pointer-events-auto bg-[#1e2127]/95 backdrop-blur-md border border-[#353b48] rounded-lg px-3 py-2 shadow-2xl max-w-full"
+          >
             {activeTool === 'move' && (
               <div className="flex flex-wrap items-center justify-center gap-2.5 text-[12px]">
                 <span className="text-[#00c978] font-semibold text-[11px]">Gizmo 3D + mm</span>
@@ -1034,7 +1313,7 @@ export function Viewport3D({
             )}
 
             {activeTool === 'rotate' && (
-              <div className="flex flex-wrap items-center justify-center gap-2.5 text-[12px]">
+              <div className="flex flex-wrap items-center justify-center gap-2 text-[12px]">
                 <span className="text-[#00c978] font-semibold text-[11px]">Rotação (°)</span>
                 {(['X', 'Y', 'Z'] as const).map((axis, idx) => (
                   <label key={axis} className="flex items-center gap-1">
@@ -1052,24 +1331,95 @@ export function Viewport3D({
                     />
                   </label>
                 ))}
+                <div className="flex items-center gap-1 pl-1 border-l border-[#353b48]">
+                  <button
+                    onClick={() => {
+                      const nextRot: [number, number, number] = [
+                        selectedModel.rotation[0],
+                        selectedModel.rotation[1],
+                        selectedModel.rotation[2] - 90,
+                      ];
+                      onUpdateModel(selectedModel.id, { rotation: nextRot });
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#252a36] hover:bg-[#323948] text-[#cbd5e1] text-[10px] font-mono-num cursor-pointer"
+                    title="Girar -90° no eixo Z"
+                  >
+                    -90° Z
+                  </button>
+                  <button
+                    onClick={() => {
+                      const nextRot: [number, number, number] = [
+                        selectedModel.rotation[0],
+                        selectedModel.rotation[1],
+                        selectedModel.rotation[2] + 90,
+                      ];
+                      onUpdateModel(selectedModel.id, { rotation: nextRot });
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#252a36] hover:bg-[#323948] text-[#cbd5e1] text-[10px] font-mono-num cursor-pointer"
+                    title="Girar +90° no eixo Z"
+                  >
+                    +90° Z
+                  </button>
+                  <button
+                    onClick={() => {
+                      const minZ = computeRotatedMinZ(selectedModel.geometry, [0, 0, 0], selectedModel.scale);
+                      onUpdateModel(selectedModel.id, {
+                        rotation: [0, 0, 0],
+                        position: [selectedModel.position[0], selectedModel.position[1], Number((-minZ).toFixed(2))],
+                      });
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#252a36] hover:bg-[#323948] text-[#f87171] text-[10px] cursor-pointer"
+                    title="Zerar rotação"
+                  >
+                    0°
+                  </button>
+                </div>
               </div>
             )}
 
             {activeTool === 'scale' && (
               <div className="flex flex-wrap items-center justify-center gap-2.5 text-[12px]">
-                <span className="text-[#00c978] font-semibold text-[11px]">Escala (%)</span>
-                <input
-                  type="number"
-                  min={10}
-                  max={400}
-                  step={5}
-                  value={Math.round(selectedModel.scale[0] * 100)}
-                  onChange={(e) => {
-                    const pct = Math.max(10, Math.min(400, Number(e.target.value) || 100)) / 100;
-                    onUpdateModel(selectedModel.id, { scale: [pct, pct, pct] });
-                  }}
-                  className="w-20 bg-[#14161a] border border-[#353b48] rounded px-2 py-0.5 font-mono-num text-white"
-                />
+                <span className="text-[#00c978] font-semibold text-[11px]">Escala</span>
+                <label className="flex items-center gap-1 text-[11px] text-[#9aa3b2]">
+                  <span>%</span>
+                  <input
+                    type="number"
+                    min={10}
+                    max={400}
+                    step={5}
+                    value={Math.round(selectedModel.scale[0] * 100)}
+                    onChange={(e) => {
+                      const pct = Math.max(10, Math.min(400, Number(e.target.value) || 100)) / 100;
+                      onUpdateModel(selectedModel.id, { scale: [pct, pct, pct] });
+                    }}
+                    className="w-16 bg-[#14161a] border border-[#353b48] rounded px-1.5 py-0.5 font-mono-num text-white"
+                  />
+                </label>
+                <label className="flex items-center gap-1 text-[11px] text-[#9aa3b2]">
+                  <span>Altura Z (mm)</span>
+                  <input
+                    aria-label="Altura Z (mm)"
+                    type="number"
+                    min={2}
+                    max={220}
+                    step={1}
+                    value={Number((selectedModel.dimensions[2] * selectedModel.scale[2]).toFixed(1))}
+                    onChange={(e) => {
+                      const targetH = Math.max(2, Math.min(220, Number(e.target.value) || 20));
+                      const baseH = Math.max(0.1, selectedModel.dimensions[2]);
+                      const factor = Number((targetH / baseH).toFixed(3));
+                      onUpdateModel(selectedModel.id, { scale: [factor, factor, factor] });
+                    }}
+                    className="w-16 bg-[#14161a] border border-[#353b48] rounded px-1.5 py-0.5 font-mono-num text-white"
+                  />
+                </label>
+                <button
+                  onClick={() => onUpdateModel(selectedModel.id, { scale: [1, 1, 1] })}
+                  className="px-2 py-0.5 rounded bg-[#252a36] hover:bg-[#323948] text-[#cbd5e1] text-[10px] font-mono-num cursor-pointer"
+                  title="Restaurar escala original 100%"
+                >
+                  100%
+                </button>
                 <span className="text-[11px] text-[#7c8596] font-mono-num">
                   {(selectedModel.dimensions[0] * selectedModel.scale[0]).toFixed(1)}×
                   {(selectedModel.dimensions[1] * selectedModel.scale[1]).toFixed(1)}×
@@ -1191,7 +1541,7 @@ export function Viewport3D({
                     onChange={(e) => setBrushRadiusMm(Number(e.target.value))}
                     className="flex-1 min-w-[100px] accent-[#00b36b]"
                   />
-                  <span className="text-[10px] shrink-0">Clique no 3D p/ retocar</span>
+                  <span className="text-[10px] shrink-0">Arraste p/ pintar • Botão direito gira • 1–4 troca cor</span>
                 </div>
               )}
 
@@ -1267,82 +1617,90 @@ export function Viewport3D({
       {/* Optional Overlay Panel */}
       {children}
 
-      {/* Camera View Controls (Bottom Left) */}
-      <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center gap-2 z-10 pointer-events-none">
-        <div className="pointer-events-auto flex items-center gap-1 bg-[#1e2127]/90 backdrop-blur border border-[#313642] rounded-md p-1">
-          <Compass className="w-3.5 h-3.5 text-[#7c8596] mx-1" />
-          {(
-            [
-              { id: 'iso', label: 'Iso' },
-              { id: 'top', label: 'Topo' },
-              { id: 'front', label: 'Frente' },
-              { id: 'right', label: 'Direita' },
-            ] as const
-          ).map((v) => (
-            <button
-              key={v.id}
-              onClick={() => setCameraPreset(v.id)}
-              className="px-2 py-0.5 rounded text-[11px] text-[#cbd5e1] hover:bg-[#2c313c] hover:text-white cursor-pointer"
-            >
-              {v.label}
-            </button>
-          ))}
+      {/* Preview Mode Vertical Layer Slider (Right) */}
+      {mode === 'preview' && sliceResult && (
+        <div className="absolute right-3 top-16 bottom-20 w-14 bg-[#1e2127]/92 backdrop-blur border border-[#313642] rounded-lg flex flex-col items-center py-2.5 z-10">
+          <Layers className="w-4 h-4 text-[#00c978] mb-1" />
+          <span className="text-[11px] font-mono-num font-bold text-white">{previewLayer}</span>
+          <span className="text-[9px] font-mono-num text-[#7c8596] mb-2">/{sliceResult.totalLayers}</span>
+          <div className="flex-1 flex items-center justify-center">
+            <input
+              type="range"
+              min={1}
+              max={Math.max(1, sliceResult.totalLayers)}
+              value={previewLayer}
+              onChange={(e) => {
+                setIsPlaying(false);
+                onPreviewLayerChange(Number(e.target.value));
+              }}
+              style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
+              className="h-full cursor-pointer"
+            />
+          </div>
+          <span className="text-[10px] font-mono-num text-[#38bdf8] mt-2">
+            {currentLayerInfo ? `${currentLayerInfo.z.toFixed(2)}mm` : '0.00'}
+          </span>
+        </div>
+      )}
+
+      {/* Unified Bottom Bar: Camera Controls + Model Dimensions / Preview Playback (NEVER overlaps) */}
+      <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 z-10 pointer-events-none">
+        <div
+          data-testid="camera-controls-bar"
+          className="pointer-events-auto flex flex-wrap items-center gap-2 max-w-full"
+        >
+          <div className="flex items-center gap-1 bg-[#1e2127]/90 backdrop-blur border border-[#313642] rounded-md p-1">
+            <Compass className="w-3.5 h-3.5 text-[#7c8596] mx-1" />
+            {(
+              [
+                { id: 'iso', label: 'Iso' },
+                { id: 'top', label: 'Topo' },
+                { id: 'front', label: 'Frente' },
+                { id: 'right', label: 'Direita' },
+              ] as const
+            ).map((v) => (
+              <button
+                key={v.id}
+                onClick={() => setCameraPreset(v.id)}
+                className="px-2 py-0.5 rounded text-[11px] text-[#cbd5e1] hover:bg-[#2c313c] hover:text-white cursor-pointer"
+              >
+                {v.label}
+              </button>
+            ))}
+          </div>
+
+          {mode === 'prepare' && selectedModel && (
+            <div className="max-w-full truncate bg-[#1e2127]/90 backdrop-blur border border-[#313642] rounded-md px-2.5 py-1 text-[11px] font-mono-num text-[#cbd5e1]">
+              <span className="text-[#00c978] font-semibold mr-2">{selectedModel.name}</span>
+              {(selectedModel.dimensions[0] * selectedModel.scale[0]).toFixed(1)} ×{' '}
+              {(selectedModel.dimensions[1] * selectedModel.scale[1]).toFixed(1)} ×{' '}
+              {(selectedModel.dimensions[2] * selectedModel.scale[2]).toFixed(1)} mm
+              <span className="text-[#6c7586] ml-2">({selectedModel.triangleCount.toLocaleString()} tris)</span>
+            </div>
+          )}
         </div>
 
-        {selectedModel && (
-          <div className="pointer-events-auto max-w-full truncate bg-[#1e2127]/90 backdrop-blur border border-[#313642] rounded-md px-2.5 py-1 text-[11px] font-mono-num text-[#cbd5e1]">
-            <span className="text-[#00c978] font-semibold mr-2">{selectedModel.name}</span>
-            {(selectedModel.dimensions[0] * selectedModel.scale[0]).toFixed(1)} ×{' '}
-            {(selectedModel.dimensions[1] * selectedModel.scale[1]).toFixed(1)} ×{' '}
-            {(selectedModel.dimensions[2] * selectedModel.scale[2]).toFixed(1)} mm
-            <span className="text-[#6c7586] ml-2">({selectedModel.triangleCount.toLocaleString()} tris)</span>
-          </div>
-        )}
-      </div>
-
-      {/* Preview Mode Layer & Move Scrubber */}
-      {mode === 'preview' && sliceResult && (
-        <>
-          <div className="absolute right-3 top-16 bottom-16 w-14 bg-[#1e2127]/92 backdrop-blur border border-[#313642] rounded-lg flex flex-col items-center py-2.5 z-10">
-            <Layers className="w-4 h-4 text-[#00c978] mb-1" />
-            <span className="text-[11px] font-mono-num font-bold text-white">{previewLayer}</span>
-            <span className="text-[9px] font-mono-num text-[#7c8596] mb-2">/{sliceResult.totalLayers}</span>
-            <div className="flex-1 flex items-center justify-center">
-              <input
-                type="range"
-                min={1}
-                max={Math.max(1, sliceResult.totalLayers)}
-                value={previewLayer}
-                onChange={(e) => {
-                  setIsPlaying(false);
-                  onPreviewLayerChange(Number(e.target.value));
-                }}
-                style={{ writingMode: 'vertical-lr', direction: 'rtl' }}
-                className="h-full cursor-pointer"
-              />
-            </div>
-            <span className="text-[10px] font-mono-num text-[#38bdf8] mt-2">
-              {currentLayerInfo ? `${currentLayerInfo.z.toFixed(2)}mm` : '0.00'}
-            </span>
-          </div>
-
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-3 bg-[#1e2127]/95 backdrop-blur border border-[#313642] rounded-lg px-3.5 py-2 shadow-xl z-10 min-w-[280px] max-w-[calc(100%-24px)]">
+        {mode === 'preview' && sliceResult && (
+          <div
+            data-testid="preview-playback-bar"
+            className="pointer-events-auto flex items-center gap-3 bg-[#1e2127]/95 backdrop-blur border border-[#313642] rounded-lg px-3 py-1.5 shadow-xl min-w-[260px] flex-1 max-w-md"
+          >
             <button
               onClick={() => setIsPlaying((p) => !p)}
-              className="w-7 h-7 rounded bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] flex items-center justify-center cursor-pointer"
+              className="w-7 h-7 rounded bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] flex items-center justify-center cursor-pointer shrink-0"
             >
               {isPlaying ? <Pause className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5 fill-current" />}
             </button>
-            <div className="flex-1 flex flex-col gap-0.5">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[#9aa3b2]">
+            <div className="flex-1 flex flex-col gap-0.5 min-w-0">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-[#9aa3b2] truncate">
                   Camada {previewLayer} •{' '}
                   <b className="text-[#34d399]">
                     {sliceResult.engineUsed === 'orca_cli' ? 'Orca C++ Embutido' : 'Motor Nativo'}
                   </b>
                 </span>
                 {currentLayerInfo?.calibrationNote && (
-                  <span className="px-1.5 py-0.5 rounded bg-[#f59e0b]/20 text-[#fbbf24] font-mono-num text-[10px]">
+                  <span className="px-1.5 py-0.5 rounded bg-[#f59e0b]/20 text-[#fbbf24] font-mono-num text-[10px] shrink-0">
                     {currentLayerInfo.calibrationNote}
                   </span>
                 )}
@@ -1358,8 +1716,8 @@ export function Viewport3D({
               />
             </div>
           </div>
-        </>
-      )}
+        )}
+      </div>
     </div>
   );
 }

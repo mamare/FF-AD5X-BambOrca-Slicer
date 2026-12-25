@@ -639,8 +639,8 @@ export function buildOrcaProfileBundle(
       parking_pos_retraction: '1',
       machine_start_gcode:
         firmwareMode === 'stock'
-          ? 'M190 S[bed_temperature_initial_layer_single]\nM109 S[nozzle_temperature_initial_layer]\nG28\nT[initial_extruder]'
-          : 'START_PRINT EXTRUDER_TEMP=[nozzle_temperature_initial_layer] BED_TEMP=[bed_temperature_initial_layer_single]\nSET_PRINT_STATS_INFO TOTAL_LAYER=[total_layer_count]',
+          ? 'M190 S[bed_temperature_initial_layer_single]\nM109 S[nozzle_temperature_initial_layer[initial_extruder]]\nG28\nT[initial_extruder]'
+          : 'START_PRINT EXTRUDER_TEMP=[nozzle_temperature_initial_layer[initial_extruder]] BED_TEMP=[bed_temperature_initial_layer_single]\nSET_PRINT_STATS_INFO TOTAL_LAYER=[total_layer_count]',
       change_filament_gcode:
         firmwareMode === 'stock'
           ? 'T[next_extruder]'
@@ -749,10 +749,10 @@ export function buildRealOrcaCliProfileFiles(options: {
     retract_length_toolchange: [isZMod ? String(flush.retractBeforeCutMm) : '0'],
     parking_pos_retraction: '1',
     machine_start_gcode: isZMod
-      ? `START_PRINT EXTRUDER_TEMP=[nozzle_temperature_initial_layer] BED_TEMP=[bed_temperature_initial_layer_single]\nSET_PRINT_STATS_INFO TOTAL_LAYER=[total_layer_count]${
+      ? `START_PRINT EXTRUDER_TEMP=[nozzle_temperature_initial_layer[initial_extruder]] BED_TEMP=[bed_temperature_initial_layer_single]\nSET_PRINT_STATS_INFO TOTAL_LAYER=[total_layer_count]${
           process.enableKamp ? '\nBED_MESH_CALIBRATE ADAPTIVE=1' : ''
         }`
-      : 'M140 S[bed_temperature_initial_layer_single]\nM104 S[nozzle_temperature_initial_layer]\nG28\nM190 S[bed_temperature_initial_layer_single]\nM109 S[nozzle_temperature_initial_layer]\nT[initial_extruder]',
+      : 'M140 S[bed_temperature_initial_layer_single]\nM104 S[nozzle_temperature_initial_layer[initial_extruder]]\nG28\nM190 S[bed_temperature_initial_layer_single]\nM109 S[nozzle_temperature_initial_layer[initial_extruder]]\nT[initial_extruder]',
     change_filament_gcode: isZMod
       ? 'BAMBORCA_EARLY_PARK_SWAP TOOL=[next_extruder]'
       : 'T[next_extruder]',
@@ -801,7 +801,7 @@ export function buildRealOrcaCliProfileFiles(options: {
     outer_wall_acceleration: String(process.outerWallAccel),
     enable_support: process.enableSupport ? '1' : '0',
     support_type: process.supportType === 'tree' ? 'tree(auto)' : 'normal(auto)',
-    support_style: process.supportStyle,
+    support_style: process.supportStyle === 'tree_organic' ? 'organic' : process.supportStyle,
     support_threshold_angle: String(process.supportThresholdAngle),
     support_top_z_distance: String(process.supportTopZDistance),
     support_interface_top_layers: String(process.supportInterfaceLayers),

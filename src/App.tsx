@@ -144,6 +144,34 @@ export default function App() {
   // Initialize build plate with 4-color AD5X Badge sample so user sees live IFS immediately
   const [models, setModels] = useState<SceneModel[]>(() => [createSampleModel('ad5x_badge_4color')]);
   const [selectedModelId, setSelectedModelId] = useState<string | null>(() => null);
+  const [undoStack, setUndoStack] = useState<SceneModel[][]>([]);
+  const [redoStack, setRedoStack] = useState<SceneModel[][]>([]);
+  const lastHistoryPushRef = useRef(0);
+
+  const snapshotModels = useCallback((list: SceneModel[]): SceneModel[] => {
+    return list.map((m) => ({
+      ...m,
+      position: [m.position[0], m.position[1], m.position[2]],
+      rotation: [m.rotation[0], m.rotation[1], m.rotation[2]],
+      scale: [m.scale[0], m.scale[1], m.scale[2]],
+      colorBands: m.colorBands.map((b) => ({ ...b })),
+      faceSlotMap: m.faceSlotMap ? { ...m.faceSlotMap } : undefined,
+    }));
+  }, []);
+
+  const pushHistorySnapshot = useCallback(
+    (current: SceneModel[], coalesceMs = 0) => {
+      const now = performance.now();
+      if (coalesceMs > 0 && now - lastHistoryPushRef.current < coalesceMs) {
+        return;
+      }
+      lastHistoryPushRef.current = now;
+      const snap = snapshotModels(current);
+      setUndoStack((prev) => [...prev.slice(-19), snap]);
+      setRedoStack([]);
+    },
+    [snapshotModels]
+  );
 
   const [sliceResult, setSliceResult] = useState<SliceResult | null>(null);
   const [isSlicing, setIsSlicing] = useState(false);
@@ -193,7 +221,7 @@ export default function App() {
   const [storeHydrated, setStoreHydrated] = useState<boolean>(false);
 
   // Open-Source AD5X Agent State
-  const [agentOpen, setAgentOpen] = useState(true);
+  const [agentOpen, setAgentOpen] = useState(false);
   const [agentThinking, setAgentThinking] = useState(false);
   const [agentProvider, setAgentProvider] = useState<AgentProviderSettings>({
     provider: 'builtin',
@@ -399,14 +427,82 @@ export default function App() {
     setSlots((prev) => prev.map((s) => (s.toolIndex === toolIndex ? { ...s, ...patch } : s)));
   }, []);
 
-  const handleUpdateModel = useCallback((id: string, patch: Partial<SceneModel>) => {
-    setModels((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)));
-  }, []);
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0) return;
+    const previous = undoStack[undoStack.length - 1];
+    setUndoStack((prev) => prev.slice(0, -1));
+    setRedoStack((rPrev) => [...rPrev.slice(-19), snapshotModels(models)]);
+    setModels(previous);
+    setSelectedModelId((curr) =>
+      curr && previous.some((m) => m.id === curr) ? curr : previous[0]?.id ?? null
+    );
+    setSliceResult(null);
+  }, [undoStack, models, snapshotModels]);
 
-  const handleDuplicateModel = useCallback((id: string) => {
-    setModels((prev) => {
-      const target = prev.find((m) => m.id === id);
-      if (!target) return prev;
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return;
+    const nextState = redoStack[redoStack.length - 1];
+    setRedoStack((prev) => prev.slice(0, -1));
+    setUndoStack((uPrev) => [...uPrev.slice(-19), snapshotModels(models)]);
+    setModels(nextState);
+    setSelectedModelId((curr) =>
+      curr && nextState.some((m) => m.id === curr) ? curr : nextState[0]?.id ?? null
+    );
+    setSliceResult(null);
+  }, [redoStack, models, snapshotModels]);
+
+  const handleSelectPlateGroup = useCallback(
+    (plateGroup: number | 'all') => {
+      if (plateGroup === 'all') {
+        setModels((prev) => prev.map((m) => ({ ...m, visible: true })));
+        setSliceResult(null);
+        showToast('Mostrando todas as mesas / peças.');
+        return;
+      }
+      const nextModels = models.map((m) => ({ ...m, visible: m.plateGroup === plateGroup }));
+      const plateVisible = nextModels.filter((m) => m.visible);
+      if (plateVisible.length === 0) return;
+
+      setModels(nextModels);
+      setSelectedModelId(plateVisible[0].id);
+      setSliceResult(null);
+
+      const plateColors: string[] = [];
+      for (const pm of plateVisible) {
+        for (const reg of pm.segmentedRegions ?? []) {
+          if (!plateColors.includes(reg.colorHex) && plateColors.length < 4) {
+            plateColors.push(reg.colorHex);
+          }
+        }
+      }
+      if (plateColors.length > 0) {
+        setSlots((prev) => buildSyncedSlots(prev, plateColors));
+        setColorViewMode('ifs_slots');
+        showToast(
+          `Mesa ${plateGroup} isolada e ${plateColors.length} ${
+            plateColors.length === 1 ? 'cor sincronizada' : 'cores sincronizadas'
+          } nos Canais IFS!`
+        );
+      } else {
+        showToast(`Mesa ${plateGroup} isolada (${plateVisible.length} peças).`);
+      }
+    },
+    [models, showToast]
+  );
+
+  const handleUpdateModel = useCallback(
+    (id: string, patch: Partial<SceneModel>) => {
+      pushHistorySnapshot(models, 250);
+      setModels((prev) => prev.map((m) => (m.id === id ? { ...m, ...patch } : m)));
+    },
+    [models, pushHistorySnapshot]
+  );
+
+  const handleDuplicateModel = useCallback(
+    (id: string) => {
+      const target = models.find((m) => m.id === id);
+      if (!target) return;
+      pushHistorySnapshot(models);
       const clone: SceneModel = {
         ...target,
         id: `clone_${Date.now()}`,
@@ -414,43 +510,48 @@ export default function App() {
         geometry: target.geometry.clone(),
         position: [Math.min(75, target.position[0] + 35), target.position[1], target.position[2]],
       };
+      setModels((prev) => [...prev, clone]);
       setSelectedModelId(clone.id);
-      return [...prev, clone];
-    });
-  }, []);
+    },
+    [models, pushHistorySnapshot]
+  );
 
-  const handleDeleteModel = useCallback((id: string) => {
-    setModels((prev) => {
-      const next = prev.filter((m) => m.id !== id);
+  const handleDeleteModel = useCallback(
+    (id: string) => {
+      if (!models.some((m) => m.id === id)) return;
+      pushHistorySnapshot(models);
+      const next = models.filter((m) => m.id !== id);
+      setModels(next);
       setSelectedModelId((curr) => (curr === id ? next[0]?.id ?? null : curr));
-      return next;
-    });
-  }, []);
+    },
+    [models, pushHistorySnapshot]
+  );
 
   const handleAutoArrange = useCallback(() => {
+    pushHistorySnapshot(models);
     setModels((prev) => autoArrangeModels(prev));
     showToast('Peças auto-organizadas na mesa 220×220 mm da AD5X.');
-  }, [showToast]);
+  }, [models, pushHistorySnapshot, showToast]);
 
   const handleCutModelAtZ = useCallback(
     (id: string, cutZ: number) => {
-      let didCut = false;
-      setModels((prev) => {
-        const target = prev.find((m) => m.id === id);
-        if (!target) return prev;
-        const split = cutModelAtHeight(target, cutZ);
-        if (!split) return prev;
-        didCut = true;
-        setSelectedModelId(split.top.id);
-        return prev.flatMap((m) => (m.id === id ? [split.bottom, split.top] : [m]));
-      });
-      if (didCut) {
-        showToast(`Peça cortada em Z = ${cutZ.toFixed(1)} mm (Base + Topo gerados na mesa).`);
-      } else {
+      const target = models.find((m) => m.id === id);
+      if (!target) {
         showToast('Escolha uma altura Z dentro do volume da peça para cortar.', 'err');
+        return;
       }
+      const split = cutModelAtHeight(target, cutZ);
+      if (!split) {
+        showToast('Escolha uma altura Z dentro do volume da peça para cortar.', 'err');
+        return;
+      }
+      pushHistorySnapshot(models);
+      setModels((prev) => prev.flatMap((m) => (m.id === id ? [split.bottom, split.top] : [m])));
+      setSelectedModelId(split.top.id);
+      setSliceResult(null);
+      showToast(`Peça cortada em Z = ${cutZ.toFixed(1)} mm (Base + Topo gerados na mesa).`);
     },
-    [showToast]
+    [models, pushHistorySnapshot, showToast]
   );
 
   const handleDropFiles = useCallback(
@@ -472,6 +573,7 @@ export default function App() {
         }
       }
       if (imported.length > 0) {
+        pushHistorySnapshot(models);
         setModels((prev) => autoArrangeModels([...prev, ...imported]));
         setSelectedModelId(imported[imported.length - 1].id);
         setActiveTab('prepare');
@@ -497,7 +599,7 @@ export default function App() {
         }
       }
     },
-    [showToast]
+    [models, pushHistorySnapshot, showToast]
   );
 
   const handleSyncPlateColorsToIfs = useCallback(
@@ -516,6 +618,7 @@ export default function App() {
       try {
         const rawModel = await loadModelFromBuffer(file.name, new Uint8Array(file.buffer).buffer, 0);
         const prepared = prepareImportedModel(rawModel, file.name);
+        pushHistorySnapshot(models);
         setModels((prev) => [...prev, prepared.model]);
         setSelectedModelId(prepared.model.id);
         setActiveTab('prepare');
@@ -541,7 +644,7 @@ export default function App() {
     } else {
       fileInputRef.current?.click();
     }
-  }, [showToast]);
+  }, [models, pushHistorySnapshot, showToast]);
 
   const handleBrowserFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -550,6 +653,7 @@ export default function App() {
       const buf = await file.arrayBuffer();
       const rawModel = await loadModelFromBuffer(file.name, buf, 0);
       const prepared = prepareImportedModel(rawModel, file.name);
+      pushHistorySnapshot(models);
       setModels((prev) => [...prev, prepared.model]);
       setSelectedModelId(prepared.model.id);
       setActiveTab('prepare');
@@ -645,7 +749,7 @@ export default function App() {
           const isMulticolor = plateHasMulticolorPainting(visibleModels);
           const modelBytes = isMulticolor
             ? await exportModelsToMulticolor3MF(visibleModels, targetSlots)
-            : exportModelsToBinarySTL(visibleModels);
+            : exportModelsToBinarySTL(visibleModels, { centerOffsetMm: [110, 110] });
           const modelFileName = isMulticolor ? 'bamborca_plate.3mf' : 'bamborca_plate.stl';
 
           const profileFiles = buildRealOrcaCliProfileFiles({
@@ -774,6 +878,7 @@ export default function App() {
         : slots;
       const firstVisible = preparedParts.find((p) => p.visible) ?? preparedParts[0];
 
+      pushHistorySnapshot(models);
       setModels(nextModels);
       if (firstVisible) setSelectedModelId(firstVisible.id);
       setSliceResult(null);
@@ -792,7 +897,7 @@ export default function App() {
         showToast(`${preparedParts.length} peças criadas (${modeLabel}) e organizadas na mesa AD5X!`);
       }
     },
-    [models, slots, runSlice, showToast]
+    [models, slots, pushHistorySnapshot, runSlice, showToast]
   );
 
   const handleSyncAndSliceCurrent = useCallback(
@@ -1350,6 +1455,7 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
               selectedModelId={selectedModelId}
               onSelectModel={setSelectedModelId}
               onUpdateModel={handleUpdateModel}
+              onSelectPlateGroup={handleSelectPlateGroup}
               process={process}
               onUpdateProcess={(patch) => setProcess((p) => ({ ...p, ...patch }))}
               onSelectProcessPreset={(name) => {
@@ -1381,6 +1487,10 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
               onPreviewColorModeChange={setPreviewColorMode}
               colorViewMode={colorViewMode}
               autoSegmentOpen={autoSegmentOpen}
+              canUndo={undoStack.length > 0}
+              canRedo={redoStack.length > 0}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
               onToggleAutoSegment={() =>
                 setAutoSegmentOpen((prev) => {
                   const next = !prev;
@@ -1509,7 +1619,7 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         {/* Toast Notification */}
         {toast && (
           <div
-            className={`fixed bottom-4 right-4 max-w-md px-3.5 py-2 rounded-lg shadow-2xl border text-[12px] font-medium flex items-center gap-2 z-50 pointer-events-none ${
+            className={`fixed bottom-16 left-1/2 -translate-x-1/2 max-w-md px-3.5 py-2 rounded-lg shadow-2xl border text-[12px] font-medium flex items-center gap-2 z-50 pointer-events-none ${
               toast.type === 'ok'
                 ? 'bg-[#16221c]/95 border-[#00b36b]/60 text-[#34d399]'
                 : 'bg-[#2a1618]/95 border-[#ef4444]/60 text-[#fca5a5]'

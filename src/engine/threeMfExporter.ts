@@ -82,6 +82,7 @@ export async function exportModelsToMulticolor3MF(
   const objectXmlChunks: string[] = [];
   const buildItems: string[] = [];
   const settingsObjects: string[] = [];
+  const plateInstances: string[] = [];
 
   const v = new THREE.Vector3();
 
@@ -103,6 +104,14 @@ export async function exportModelsToMulticolor3MF(
     const pos = new THREE.Vector3(model.position[0] + 110, model.position[1] + 110, model.position[2]);
     const scl = new THREE.Vector3(model.scale[0], model.scale[1], model.scale[2]);
     matrix.compose(pos, quat, scl);
+
+    // Pre-pass: ensure rotated models never sink below Z = 0 in OrcaSlicer
+    let minWorldZ = Infinity;
+    for (let i = 0; i < posAttr.count; i++) {
+      v.fromBufferAttribute(posAttr, i).applyMatrix4(matrix);
+      if (v.z < minWorldZ) minWorldZ = v.z;
+    }
+    const liftZ = minWorldZ < 0 ? -minWorldZ : 0;
 
     // Deduplicate vertices for compact, valid 3MF mesh
     const vertMap = new Map<string, number>();
@@ -132,8 +141,9 @@ export async function exportModelsToMulticolor3MF(
       let zAvgWorld = 0;
       for (let k = 0; k < 3; k++) {
         v.fromBufferAttribute(posAttr, i0 + k).applyMatrix4(matrix);
-        zAvgWorld += v.z;
-        triVerts[k] = getVertIndex(v.x, v.y, v.z);
+        const wz = v.z + liftZ;
+        zAvgWorld += wz;
+        triVerts[k] = getVertIndex(v.x, v.y, wz);
       }
       zAvgWorld /= 3;
 
@@ -168,7 +178,16 @@ ${trianglesXml.join('\n')}
     settingsObjects.push(`  <object id="${objectId}">
     <metadata key="name" value="${escapeXml(model.name)}"/>
     <metadata key="extruder" value="${model.slotIndex + 1}"/>
+    <part id="1" subtype="normal_part">
+      <metadata key="name" value="${escapeXml(model.name)}"/>
+      <metadata key="extruder" value="${model.slotIndex + 1}"/>
+    </part>
   </object>`);
+
+    plateInstances.push(`    <model_instance>
+      <metadata key="object_id" value="${objectId}"/>
+      <metadata key="instance_id" value="0"/>
+    </model_instance>`);
   });
 
   const modelXml = `<?xml version="1.0" encoding="UTF-8"?>
@@ -188,6 +207,7 @@ ${settingsObjects.join('\n')}
   <plate>
     <metadata key="plater_id" value="1"/>
     <metadata key="plater_name" value="AD5X Plate 1"/>
+${plateInstances.join('\n')}
   </plate>
 </config>`;
 

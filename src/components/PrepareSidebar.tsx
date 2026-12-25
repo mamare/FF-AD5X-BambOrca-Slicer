@@ -53,6 +53,7 @@ interface PrepareSidebarProps {
   selectedModelId: string | null;
   onSelectModel: (id: string) => void;
   onUpdateModel: (id: string, patch: Partial<SceneModel>) => void;
+  onSelectPlateGroup?: (plateGroup: number | 'all') => void;
   process: ProcessSettings;
   onUpdateProcess: (patch: Partial<ProcessSettings>) => void;
   onSelectProcessPreset: (presetName: string) => void;
@@ -61,6 +62,15 @@ interface PrepareSidebarProps {
 }
 
 type ProcessTab = 'quality' | 'strength' | 'speed' | 'support' | 'ifs' | 'others';
+
+function isLightHex(hex: string): boolean {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return false;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b > 175;
+}
 
 export function PrepareSidebar({
   nozzleSize,
@@ -79,6 +89,7 @@ export function PrepareSidebar({
   selectedModelId,
   onSelectModel,
   onUpdateModel,
+  onSelectPlateGroup,
   process,
   onUpdateProcess,
   onSelectProcessPreset,
@@ -195,7 +206,7 @@ export function PrepareSidebar({
                       className="relative w-6 h-6 rounded flex items-center justify-center text-[10px] font-bold font-mono-num cursor-pointer border border-white/25 shrink-0"
                       style={{
                         backgroundColor: slot.colorHex,
-                        color: slot.colorHex.toLowerCase() === '#f1f5f9' ? '#111827' : '#ffffff',
+                        color: isLightHex(slot.colorHex) ? '#111827' : '#ffffff',
                       }}
                     >
                       {slot.slotId}
@@ -352,6 +363,81 @@ export function PrepareSidebar({
               Objetos na Mesa ({models.length})
             </span>
           </div>
+          {(() => {
+            const plateGroups = Array.from(
+              new Set(
+                models
+                  .map((m) => m.plateGroup)
+                  .filter((pg): pg is number => typeof pg === 'number' && pg >= 1)
+              )
+            ).sort((a, b) => a - b);
+            if (plateGroups.length < 2 || !onSelectPlateGroup) return null;
+            const visibleModels = models.filter((m) => m.visible);
+            const allVisible = visibleModels.length === models.length;
+            const isolatedPlate =
+              !allVisible &&
+              visibleModels.length > 0 &&
+              plateGroups.find((pg) => visibleModels.every((m) => m.plateGroup === pg));
+            return (
+              <div className="p-2 rounded-lg bg-[#14171d] border border-[#2c3342] space-y-1.5">
+                <div className="text-[10px] font-semibold text-[#9aa3b2] flex items-center gap-1">
+                  <Layers className="w-3 h-3 text-[#34d399]" />
+                  <span>Mesas (Pratos) — {plateGroups.length} mesas</span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  <button
+                    data-plate-btn="all"
+                    onClick={() => onSelectPlateGroup('all')}
+                    className={`px-2 py-1 rounded text-[10px] font-semibold cursor-pointer ${
+                      allVisible
+                        ? 'bg-[#00b36b] text-[#0c1410]'
+                        : 'bg-[#20242d] text-[#cbd5e1] hover:bg-[#2a303d]'
+                    }`}
+                  >
+                    Todas
+                  </button>
+                  {plateGroups.map((pg) => {
+                    const plateModels = models.filter((m) => m.plateGroup === pg);
+                    const colors: string[] = [];
+                    for (const pm of plateModels) {
+                      for (const reg of pm.segmentedRegions ?? []) {
+                        if (!colors.includes(reg.colorHex) && colors.length < 4) {
+                          colors.push(reg.colorHex);
+                        }
+                      }
+                    }
+                    const isActive = isolatedPlate === pg;
+                    return (
+                      <button
+                        key={pg}
+                        data-plate-btn={String(pg)}
+                        onClick={() => onSelectPlateGroup(pg)}
+                        className={`flex items-center gap-1 px-2 py-1 rounded text-[10px] font-semibold cursor-pointer border ${
+                          isActive
+                            ? 'bg-[#00b36b]/20 border-[#00b36b] text-[#34d399]'
+                            : 'bg-[#20242d] border-[#2e3442] text-[#cbd5e1] hover:bg-[#2a303d]'
+                        }`}
+                        title={`Isolar Mesa ${pg} e sincronizar suas cores nos canais IFS`}
+                      >
+                        <span>Mesa {pg}</span>
+                        {colors.length > 0 && (
+                          <span className="flex items-center gap-0.5 ml-0.5">
+                            {colors.map((hex, i) => (
+                              <span
+                                key={`${pg}_${hex}_${i}`}
+                                className="w-2 h-2 rounded-full border border-white/25"
+                                style={{ backgroundColor: hex }}
+                              />
+                            ))}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
           {models.length === 0 ? (
             <p className="text-[11px] text-[#6c7586] italic">
               Importe um GLB/FBX/STL/OBJ/3MF ou escolha um modelo na barra superior.

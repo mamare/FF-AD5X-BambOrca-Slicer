@@ -7,8 +7,13 @@ import { normalizeToPrinterZUp } from './meshLoader';
  * Exports all visible SceneModels (with position, rotation, scale applied in bed coordinates)
  * into a single binary STL Uint8Array ready for OrcaSlicer CLI or GUI handoff.
  */
-export function exportModelsToBinarySTL(models: SceneModel[]): Uint8Array {
+export function exportModelsToBinarySTL(
+  models: SceneModel[],
+  options?: { centerOffsetMm?: [number, number] }
+): Uint8Array {
   const visible = models.filter((m) => m.visible);
+  const offsetX = options?.centerOffsetMm?.[0] ?? 0;
+  const offsetY = options?.centerOffsetMm?.[1] ?? 0;
   let totalTriangles = 0;
 
   const bakedArrays: Float32Array[] = [];
@@ -28,7 +33,11 @@ export function exportModelsToBinarySTL(models: SceneModel[]): Uint8Array {
         'XYZ'
       )
     );
-    const pos = new THREE.Vector3(model.position[0], model.position[1], model.position[2]);
+    const pos = new THREE.Vector3(
+      model.position[0] + offsetX,
+      model.position[1] + offsetY,
+      model.position[2]
+    );
     const scl = new THREE.Vector3(model.scale[0], model.scale[1], model.scale[2]);
     matrix.compose(pos, quat, scl);
 
@@ -92,8 +101,58 @@ export function exportModelsToBinarySTL(models: SceneModel[]): Uint8Array {
   return new Uint8Array(buffer);
 }
 
+type Pt3 = [number, number, number];
+
+function lerpPtAtZ(p1: Pt3, p2: Pt3, cutZ: number): Pt3 {
+  const dz = p2[2] - p1[2];
+  const t = Math.abs(dz) < 1e-8 ? 0 : (cutZ - p1[2]) / dz;
+  return [
+    p1[0] + (p2[0] - p1[0]) * t,
+    p1[1] + (p2[1] - p1[1]) * t,
+    cutZ,
+  ];
+}
+
+function clipTriangleByZPlane(
+  p0: Pt3,
+  p1: Pt3,
+  p2: Pt3,
+  cutZ: number
+): { below: Array<[Pt3, Pt3, Pt3]>; above: Array<[Pt3, Pt3, Pt3]> } {
+  const pts: Pt3[] = [p0, p1, p2];
+  const eps = 1e-5;
+  const dists = pts.map((p) => p[2] - cutZ);
+  const allBelow = dists.every((d) => d <= eps);
+  const allAbove = dists.every((d) => d >= -eps);
+
+  if (allBelow) return { below: [[p0, p1, p2]], above: [] };
+  if (allAbove) return { below: [], above: [[p0, p1, p2]] };
+
+  // Find lone vertex on one side of the cut plane (preserving winding order via cyclic rotation)
+  const isAbove = dists.map((d) => d > 0);
+  const aboveCount = isAbove.filter(Boolean).length;
+  const loneIsAbove = aboveCount === 1;
+  const loneIdx = isAbove.findIndex((a) => a === loneIsAbove);
+  const vLone = pts[loneIdx];
+  const vNext = pts[(loneIdx + 1) % 3];
+  const vPrev = pts[(loneIdx + 2) % 3];
+
+  const i1 = lerpPtAtZ(vLone, vNext, cutZ);
+  const i2 = lerpPtAtZ(vLone, vPrev, cutZ);
+
+  const loneTri: [Pt3, Pt3, Pt3] = [vLone, i1, i2];
+  const quadTri1: [Pt3, Pt3, Pt3] = [i1, vNext, vPrev];
+  const quadTri2: [Pt3, Pt3, Pt3] = [i1, vPrev, i2];
+
+  return loneIsAbove
+    ? { below: [quadTri1, quadTri2], above: [loneTri] }
+    : { below: [loneTri], above: [quadTri1, quadTri2] };
+}
+
 /**
- * Splits a model horizontally at `cutZ` (in model height mm) into two separate printable geometries (Bottom & Top).
+ * Splits a model horizontally at `cutZ` (in model height mm) into two clean planar printable geometries
+ * (Bottom & Top), clipping straddling triangles exactly at the cut plane and preserving vertex RGB colors
+ * and per-triangle IFS `faceSlotMap` assignments.
  */
 export function cutModelAtHeight(
   model: SceneModel,
@@ -104,19 +163,50 @@ export function cutModelAtHeight(
   const triCount = Math.floor(count / 3);
   const bottomVerts: number[] = [];
   const topVerts: number[] = [];
+  const origRgb = model.triangleColorsRgb;
+  const origFaceMap = model.faceSlotMap;
+
+  const bottomRgb: number[] = [];
+  const topRgb: number[] = [];
+  const bottomFaceMap: Record<number, 0 | 1 | 2 | 3> = {};
+  const topFaceMap: Record<number, 0 | 1 | 2 | 3> = {};
+  let bottomTriCount = 0;
+  let topTriCount = 0;
 
   const localCutZ = cutZ / Math.max(0.01, model.scale[2]);
 
+  const pushTri = (
+    targetVerts: number[],
+    targetRgb: number[],
+    targetFaceMap: Record<number, 0 | 1 | 2 | 3>,
+    triIdxRef: 'bottom' | 'top',
+    tri: [Pt3, Pt3, Pt3],
+    srcTri: number
+  ) => {
+    for (const p of tri) {
+      targetVerts.push(p[0], p[1], p[2]);
+    }
+    const dstIdx = triIdxRef === 'bottom' ? bottomTriCount++ : topTriCount++;
+    if (origRgb && srcTri * 3 + 2 < origRgb.length) {
+      targetRgb.push(origRgb[srcTri * 3], origRgb[srcTri * 3 + 1], origRgb[srcTri * 3 + 2]);
+    }
+    if (origFaceMap && origFaceMap[srcTri] !== undefined) {
+      targetFaceMap[dstIdx] = origFaceMap[srcTri];
+    }
+  };
+
   for (let t = 0; t < triCount; t++) {
     const i0 = t * 3;
-    const z0 = posAttr.getZ(i0);
-    const z1 = posAttr.getZ(i0 + 1);
-    const z2 = posAttr.getZ(i0 + 2);
-    const avgZ = (z0 + z1 + z2) / 3;
+    const p0: Pt3 = [posAttr.getX(i0), posAttr.getY(i0), posAttr.getZ(i0)];
+    const p1: Pt3 = [posAttr.getX(i0 + 1), posAttr.getY(i0 + 1), posAttr.getZ(i0 + 1)];
+    const p2: Pt3 = [posAttr.getX(i0 + 2), posAttr.getY(i0 + 2), posAttr.getZ(i0 + 2)];
+    const { below, above } = clipTriangleByZPlane(p0, p1, p2, localCutZ);
 
-    const target = avgZ <= localCutZ ? bottomVerts : topVerts;
-    for (let k = 0; k < 3; k++) {
-      target.push(posAttr.getX(i0 + k), posAttr.getY(i0 + k), posAttr.getZ(i0 + k));
+    for (const tri of below) {
+      pushTri(bottomVerts, bottomRgb, bottomFaceMap, 'bottom', tri, t);
+    }
+    for (const tri of above) {
+      pushTri(topVerts, topRgb, topFaceMap, 'top', tri, t);
     }
   }
 
@@ -135,29 +225,34 @@ export function cutModelAtHeight(
   rawTop.dispose();
 
   const shiftX = Math.max(20, (model.dimensions[0] * model.scale[0]) / 2 + 8);
+  const now = Date.now();
 
   const bottom: SceneModel = {
     ...model,
-    id: `${model.id}_bot_${Date.now()}`,
+    id: `${model.id}_bot_${now}`,
     name: `${model.name} (Base)`,
     geometry: normBottom.geometry,
     dimensions: normBottom.dimensions,
     triangleCount: normBottom.triangleCount,
     position: [Math.max(-90, model.position[0] - shiftX * 0.5), model.position[1], 0],
     colorBands: [],
-    faceSlotMap: undefined,
+    triangleColorsRgb: origRgb && bottomRgb.length === bottomTriCount * 3 ? new Uint8Array(bottomRgb) : undefined,
+    faceSlotMap: Object.keys(bottomFaceMap).length > 0 ? bottomFaceMap : undefined,
+    segmentedRegions: undefined,
   };
 
   const top: SceneModel = {
     ...model,
-    id: `${model.id}_top_${Date.now() + 1}`,
+    id: `${model.id}_top_${now + 1}`,
     name: `${model.name} (Topo)`,
     geometry: normTop.geometry,
     dimensions: normTop.dimensions,
     triangleCount: normTop.triangleCount,
     position: [Math.min(90, model.position[0] + shiftX * 0.5), model.position[1], 0],
     colorBands: [],
-    faceSlotMap: undefined,
+    triangleColorsRgb: origRgb && topRgb.length === topTriCount * 3 ? new Uint8Array(topRgb) : undefined,
+    faceSlotMap: Object.keys(topFaceMap).length > 0 ? topFaceMap : undefined,
+    segmentedRegions: undefined,
   };
 
   return { bottom, top };

@@ -1,0 +1,441 @@
+import { describe, expect, test } from 'bun:test';
+import JSZip from 'jszip';
+import * as THREE from 'three';
+import {
+  buildOrcaProfileBundle,
+  buildRealOrcaCliProfileFiles,
+  createDefaultFlushSettings,
+  DEFAULT_IFS_SLOTS,
+  PROCESS_PRESETS,
+} from '../src/data/ad5xPresets';
+import { parseOrcaGcodeToSliceResult } from '../src/engine/gcodeParser';
+import {
+  createCalibrationModel,
+  createSampleModel,
+  normalizeToPrinterZUp,
+  parseOBJ,
+  parseSTL,
+} from '../src/engine/meshLoader';
+import {
+  analyzeModelColors,
+  autoSegmentMesh,
+  extractRegionsToMultipartModels,
+} from '../src/engine/meshSegmenter';
+import { slicePlate } from '../src/engine/slicerEngine';
+import { cutModelAtHeight, exportModelsToBinarySTL } from '../src/engine/stlExporter';
+import {
+  encodeOrcaPaintColor,
+  exportModelsToMulticolor3MF,
+  plateHasMulticolorPainting,
+} from '../src/engine/threeMfExporter';
+import type { SceneModel } from '../src/types/slicer';
+
+/**
+ * Builds a synthetic 8-color chibi figurine matching the user's character palette:
+ * Black base, Yellow/Red boots, White socks, Green shorts, Red hoodie, Skin face, Brown hair, Blonde bangs.
+ */
+function buildSyntheticChibi8ColorModel(): SceneModel {
+  const parts: Array<{
+    box: [number, number, number];
+    pos: [number, number, number];
+    rgb: [number, number, number];
+  }> = [
+    { box: [56, 56, 6], pos: [0, 0, 3], rgb: [24, 24, 28] }, // Base preta
+    { box: [18, 22, 16], pos: [-12, 0, 14], rgb: [235, 190, 20] }, // Bota amarela
+    { box: [18, 22, 16], pos: [12, 0, 14], rgb: [215, 42, 42] }, // Bota vermelha
+    { box: [12, 12, 12], pos: [-12, 0, 26], rgb: [240, 244, 248] }, // Meia branca
+    { box: [32, 22, 18], pos: [0, 0, 36], rgb: [38, 152, 68] }, // Shorts verde
+    { box: [36, 26, 28], pos: [0, 0, 59], rgb: [210, 38, 38] }, // Moletom vermelho
+    { box: [32, 28, 24], pos: [0, 0, 85], rgb: [242, 200, 164] }, // Rosto pele
+    { box: [42, 34, 18], pos: [0, -2, 102], rgb: [130, 82, 44] }, // Cabelo castanho
+    { box: [26, 18, 10], pos: [0, 10, 108], rgb: [240, 220, 120] }, // Franja loira
+  ];
+
+  const positions: number[] = [];
+  const rgbList: number[] = [];
+
+  for (const part of parts) {
+    const raw = new THREE.BoxGeometry(part.box[0], part.box[1], part.box[2], 2, 2, 2);
+    const nonIdx = raw.index ? raw.toNonIndexed() : raw;
+    const pos = nonIdx.attributes.position;
+    const triCount = Math.floor(pos.count / 3);
+    for (let i = 0; i < pos.count; i++) {
+      positions.push(
+        pos.getX(i) + part.pos[0],
+        pos.getY(i) + part.pos[1],
+        pos.getZ(i) + part.pos[2]
+      );
+    }
+    for (let t = 0; t < triCount; t++) {
+      rgbList.push(part.rgb[0], part.rgb[1], part.rgb[2]);
+    }
+    raw.dispose();
+    if (nonIdx !== raw) nonIdx.dispose();
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  const norm = normalizeToPrinterZUp(geo);
+  geo.dispose();
+
+  return {
+    id: 'test_chibi_8color',
+    name: 'boneco_1_chibi',
+    geometry: norm.geometry,
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    slotIndex: 0,
+    colorBands: [],
+    triangleColorsRgb: new Uint8Array(rgbList),
+    visible: true,
+    dimensions: norm.dimensions,
+    triangleCount: norm.triangleCount,
+  };
+}
+
+describe('FF-AD5X BambOrca Core Engine Suite', () => {
+  test('analyzeModelColors distinguishes 8-color chibi from solid single-color mesh', () => {
+    const chibi = buildSyntheticChibi8ColorModel();
+    const info = analyzeModelColors(chibi.triangleColorsRgb);
+    expect(info.hasMultipleColors).toBe(true);
+    expect(info.estimatedColors).toBeGreaterThanOrEqual(5);
+    expect(info.palettePreview.length).toBe(info.estimatedColors);
+
+    const solidRgb = new Uint8Array(300 * 3);
+    for (let i = 0; i < 300; i++) {
+      solidRgb[i * 3] = 180;
+      solidRgb[i * 3 + 1] = 180;
+      solidRgb[i * 3 + 2] = 180;
+    }
+    const solidInfo = analyzeModelColors(solidRgb);
+    expect(solidInfo.hasMultipleColors).toBe(false);
+    expect(analyzeModelColors(undefined).hasMultipleColors).toBe(false);
+  });
+
+  test('autoSegmentMesh works across all 4 built-in methods', () => {
+    const chibi = buildSyntheticChibi8ColorModel();
+
+    const byColor = autoSegmentMesh(chibi, {
+      method: 'glb_texture_colors',
+      angleThresholdDeg: 32,
+      targetParts: 8,
+      maxColorsPerPlate: 4,
+    });
+    expect(byColor.regions.length).toBeGreaterThanOrEqual(6);
+    expect(byColor.plateSummary.length).toBeGreaterThanOrEqual(2);
+    expect(Object.keys(byColor.faceSlotMap).length).toBe(chibi.triangleCount);
+
+    const bySmart = autoSegmentMesh(chibi, {
+      method: 'smart_parts',
+      angleThresholdDeg: 32,
+      targetParts: 6,
+      maxColorsPerPlate: 4,
+    });
+    expect(bySmart.regions.length).toBeGreaterThanOrEqual(2);
+    expect(bySmart.plateSummary.length).toBeGreaterThanOrEqual(1);
+
+    const byRelief = autoSegmentMesh(chibi, {
+      method: 'relief_emboss',
+      angleThresholdDeg: 32,
+      targetParts: 4,
+      maxColorsPerPlate: 4,
+    });
+    expect(byRelief.regions.length).toBeGreaterThanOrEqual(2);
+
+    const byHeight = autoSegmentMesh(chibi, {
+      method: 'height_zones',
+      angleThresholdDeg: 32,
+      targetParts: 6,
+      maxColorsPerPlate: 4,
+    });
+    expect(byHeight.regions.length).toBe(6);
+    expect(byHeight.plateSummary.length).toBeGreaterThanOrEqual(2);
+  });
+
+  test('extractRegionsToMultipartModels creates <=4 IFS slots per plate and valid monocor parts', () => {
+    const chibi = buildSyntheticChibi8ColorModel();
+    const seg = autoSegmentMesh(chibi, {
+      method: 'glb_texture_colors',
+      angleThresholdDeg: 32,
+      targetParts: 8,
+      maxColorsPerPlate: 4,
+    });
+
+    const grouped = extractRegionsToMultipartModels(chibi, seg.regions, 'by_plate_group');
+    expect(grouped.length).toBe(seg.plateSummary.length);
+    for (const part of grouped) {
+      const slots = new Set(Object.values(part.faceSlotMap ?? {}));
+      expect(slots.size).toBeLessThanOrEqual(4);
+      expect(part.triangleCount).toBeGreaterThan(0);
+      expect(Math.abs(part.position[0])).toBeLessThanOrEqual(110);
+      expect(Math.abs(part.position[1])).toBeLessThanOrEqual(110);
+    }
+
+    const mono = extractRegionsToMultipartModels(chibi, seg.regions, 'by_region');
+    expect(mono.length).toBe(seg.regions.length);
+    for (const part of mono) {
+      expect(part.faceSlotMap).toBeUndefined();
+      expect(part.triangleCount).toBeGreaterThan(0);
+    }
+  });
+
+  test('STL and OBJ parsers round-trip geometry with optional centerOffsetMm', () => {
+    const cube = createSampleModel('calibration_cube');
+    const centeredStl = exportModelsToBinarySTL([cube]);
+    const shiftedStl = exportModelsToBinarySTL([cube], { centerOffsetMm: [110, 110] });
+
+    const parsedCentered = parseSTL(new Uint8Array(centeredStl).buffer);
+    const parsedShifted = parseSTL(new Uint8Array(shiftedStl).buffer);
+    parsedCentered.computeBoundingBox();
+    parsedShifted.computeBoundingBox();
+
+    expect(parsedShifted.boundingBox!.min.x - parsedCentered.boundingBox!.min.x).toBeCloseTo(110, 1);
+    expect(parsedShifted.boundingBox!.min.y - parsedCentered.boundingBox!.min.y).toBeCloseTo(110, 1);
+    expect(parsedShifted.boundingBox!.min.x).toBeGreaterThan(0);
+    expect(parsedShifted.boundingBox!.max.x).toBeLessThan(220);
+
+    const objText = `
+v 0 0 0
+v 20 0 0
+v 20 20 0
+v 0 20 0
+v 0 0 20
+f 1 2 3 4
+f 1 2 5
+f 2 3 5
+f 3 4 5
+f 4 1 5
+`;
+    const parsedObj = parseOBJ(objText);
+    expect(parsedObj.attributes.position.count).toBe(6 * 3);
+  });
+
+  test('cutModelAtHeight clips straddling triangles cleanly and preserves colors and faceSlotMap', () => {
+    const cube = createSampleModel('calibration_cube');
+    const triCount = cube.triangleCount;
+    const rgb = new Uint8Array(triCount * 3);
+    const faceMap: Record<number, 0 | 1 | 2 | 3> = {};
+    for (let t = 0; t < triCount; t++) {
+      rgb[t * 3] = 220;
+      rgb[t * 3 + 1] = 40;
+      rgb[t * 3 + 2] = 60;
+      faceMap[t] = (t % 4) as 0 | 1 | 2 | 3;
+    }
+    cube.triangleColorsRgb = rgb;
+    cube.faceSlotMap = faceMap;
+
+    const cut = cutModelAtHeight(cube, 10);
+    expect(cut).not.toBeNull();
+    expect(cut!.bottom.dimensions[2]).toBeCloseTo(10, 1);
+    expect(cut!.top.dimensions[2]).toBeCloseTo(10, 1);
+    expect(cut!.bottom.triangleColorsRgb?.length).toBe(cut!.bottom.triangleCount * 3);
+    expect(cut!.top.triangleColorsRgb?.length).toBe(cut!.top.triangleCount * 3);
+    expect(Object.keys(cut!.bottom.faceSlotMap ?? {}).length).toBe(cut!.bottom.triangleCount);
+    expect(Object.keys(cut!.top.faceSlotMap ?? {}).length).toBe(cut!.top.triangleCount);
+    expect(cut!.bottom.segmentedRegions).toBeUndefined();
+    expect(cut!.top.segmentedRegions).toBeUndefined();
+  });
+
+  test('exportModelsToMulticolor3MF emits valid Orca/Bambu nibbles, Z-lift, and v2.5.4 metadata', async () => {
+    expect(encodeOrcaPaintColor(0)).toBe('4');
+    expect(encodeOrcaPaintColor(1)).toBe('8');
+    expect(encodeOrcaPaintColor(2)).toBe('0C');
+    expect(encodeOrcaPaintColor(3)).toBe('1C');
+
+    const badge = createSampleModel('ad5x_badge_4color');
+    badge.slotIndex = 0;
+    badge.rotation = [45, 0, 0]; // forces vertices below Z=0 prior to Z-lift
+    badge.faceSlotMap = { 0: 0, 1: 1, 2: 2, 3: 3 };
+    expect(plateHasMulticolorPainting([badge])).toBe(true);
+
+    const bytes = await exportModelsToMulticolor3MF([badge], DEFAULT_IFS_SLOTS);
+    const zip = await JSZip.loadAsync(bytes);
+    const modelXml = await zip.file('3D/3dmodel.model')!.async('text');
+    const settingsXml = await zip.file('Metadata/model_settings.config')!.async('text');
+
+    expect(modelXml).toContain('paint_color="8"');
+    expect(modelXml).toContain('paint_color="0C"');
+    expect(modelXml).toContain('paint_color="1C"');
+    // Verify no negative Z coordinates after lift
+    const zMatches = Array.from(modelXml.matchAll(/z="([-0-9.]+)"/g)).map((m) => parseFloat(m[1]));
+    expect(zMatches.length).toBeGreaterThan(0);
+    expect(Math.min(...zMatches)).toBeGreaterThanOrEqual(0);
+
+    expect(settingsXml).toContain('<part id="1" subtype="normal_part">');
+    expect(settingsXml).toContain('<model_instance>');
+    expect(settingsXml).toContain('<metadata key="object_id" value="1"/>');
+  });
+
+  test('buildRealOrcaCliProfileFiles and buildOrcaProfileBundle emit exact OrcaSlicer C++ syntax', () => {
+    const proc = {
+      ...PROCESS_PRESETS['0.20mm Padrão AD5X (Equilibrado)'],
+      supportStyle: 'tree_organic' as const,
+    };
+    const flush = createDefaultFlushSettings(DEFAULT_IFS_SLOTS, 'zmod_quickswap');
+
+    const cli = buildRealOrcaCliProfileFiles({
+      nozzleSize: 0.4,
+      plateType: 'textured_pei',
+      firmwareMode: 'stock',
+      process: proc,
+      slots: DEFAULT_IFS_SLOTS,
+      flush,
+    });
+    const machine = JSON.parse(cli.machineJson);
+    const process = JSON.parse(cli.processJson);
+
+    expect(machine.machine_start_gcode).toContain('[nozzle_temperature_initial_layer[initial_extruder]]');
+    expect(process.support_style).toBe('organic');
+    expect(process.flush_volumes_matrix.length).toBe(16);
+    expect(cli.filamentJsons.length).toBe(4);
+    for (const fj of cli.filamentJsons) {
+      expect(() => JSON.parse(fj)).not.toThrow();
+    }
+
+    const bundle = buildOrcaProfileBundle(0.4, 'zmod_quickswap', proc, DEFAULT_IFS_SLOTS, flush);
+    const m = bundle.machine_profile as { machine_start_gcode: string };
+    expect(m.machine_start_gcode).toContain('[nozzle_temperature_initial_layer[initial_extruder]]');
+  });
+
+  test('slicePlate supports single-color, 4-color faceSlotMap models, and calibration towers', () => {
+    const proc = PROCESS_PRESETS['0.20mm Padrão AD5X (Equilibrado)'];
+    const flush = createDefaultFlushSettings(DEFAULT_IFS_SLOTS, 'stock');
+
+    // Single-color cube
+    const cube = createSampleModel('calibration_cube');
+    const resSingle = slicePlate({
+      models: [cube],
+      slots: DEFAULT_IFS_SLOTS,
+      process: proc,
+      flush,
+      nozzleSize: 0.4,
+      plateType: 'textured_pei',
+      firmwareMode: 'stock',
+    });
+    expect(resSingle.totalLayers).toBeGreaterThan(20);
+    expect(resSingle.filamentChanges).toBe(0);
+    expect(resSingle.gcode).toContain('G1 ');
+
+    // 4-color faceSlotMap AI-segmented figurine plate
+    const chibi = buildSyntheticChibi8ColorModel();
+    const seg = autoSegmentMesh(chibi, {
+      method: 'glb_texture_colors',
+      angleThresholdDeg: 32,
+      targetParts: 4,
+      maxColorsPerPlate: 4,
+    });
+    chibi.segmentedRegions = seg.regions;
+    chibi.faceSlotMap = seg.faceSlotMap;
+
+    const resMulti = slicePlate({
+      models: [chibi],
+      slots: DEFAULT_IFS_SLOTS,
+      process: proc,
+      flush,
+      nozzleSize: 0.4,
+      plateType: 'textured_pei',
+      firmwareMode: 'stock',
+    });
+    expect(resMulti.usedSlots.length).toBeGreaterThanOrEqual(2);
+    expect(resMulti.filamentChanges).toBeGreaterThan(0);
+    expect(resMulti.primeTowerWeightGrams).toBeGreaterThan(0);
+    expect(resMulti.gcode).toContain('T1');
+
+    // Calibration towers
+    const tempTower = createCalibrationModel('temp_tower', {
+      startValue: 230,
+      endValue: 195,
+      stepValue: 5,
+      slotIndex: 0,
+    });
+    const resTemp = slicePlate({
+      models: [tempTower],
+      slots: DEFAULT_IFS_SLOTS,
+      process: proc,
+      flush,
+      nozzleSize: 0.4,
+      plateType: 'textured_pei',
+      firmwareMode: 'zmod_quickswap',
+    });
+    expect(resTemp.gcode).toContain('M104 S230');
+    expect(resTemp.layers.some((l) => l.calibrationNote?.includes('°C'))).toBe(true);
+
+    const paTower = createCalibrationModel('pressure_advance', {
+      startValue: 0,
+      endValue: 0.08,
+      stepValue: 0.01,
+      slotIndex: 0,
+    });
+    const resPa = slicePlate({
+      models: [paTower],
+      slots: DEFAULT_IFS_SLOTS,
+      process: proc,
+      flush,
+      nozzleSize: 0.4,
+      plateType: 'textured_pei',
+      firmwareMode: 'zmod_quickswap',
+    });
+    expect(resPa.gcode).toContain('SET_PRESSURE_ADVANCE');
+
+    const flushTower = createCalibrationModel('ifs_flush', {
+      startValue: 80,
+      endValue: 430,
+      stepValue: 70,
+      slotIndex: 0,
+      secondarySlotIndex: 1,
+    });
+    const resFlush = slicePlate({
+      models: [flushTower],
+      slots: DEFAULT_IFS_SLOTS,
+      process: proc,
+      flush,
+      nozzleSize: 0.4,
+      plateType: 'textured_pei',
+      firmwareMode: 'stock',
+    });
+    expect(resFlush.totalLayers).toBeGreaterThan(5);
+  });
+
+  test('parseOrcaGcodeToSliceResult parses multi-tool OrcaSlicer G-code metrics', () => {
+    const sampleGcode = `
+; estimated printing time (normal mode) = 1h 12m 30s
+; total filament used [g] = 42.85
+M83
+;LAYER_CHANGE
+;Z:0.20
+;HEIGHT:0.20
+T0
+;TYPE:Outer wall
+G1 X100 Y100 E0.50 F9000
+G1 X120 Y100 E0.85 F9000
+;TYPE:Inner wall
+G1 X120 Y120 E0.90 F12000
+T1
+;TYPE:Prime tower
+G1 X180 Y180 E6.50 F8400
+;LAYER_CHANGE
+;Z:0.40
+;HEIGHT:0.20
+;TYPE:Outer wall
+G1 X120 Y100 E0.85 F9000
+;TYPE:Sparse infill
+G1 X100 Y100 E0.60 F15000
+`;
+    const parsed = parseOrcaGcodeToSliceResult({
+      gcode: sampleGcode,
+      slots: DEFAULT_IFS_SLOTS,
+      process: PROCESS_PRESETS['0.20mm Padrão AD5X (Equilibrado)'],
+      flush: createDefaultFlushSettings(DEFAULT_IFS_SLOTS, 'zmod_quickswap'),
+      nozzleSize: 0.4,
+      firmwareMode: 'zmod_quickswap',
+    });
+    expect(parsed.engineUsed).toBe('orca_cli');
+    expect(parsed.totalLayers).toBe(2);
+    expect(parsed.totalWeightGrams).toBeCloseTo(42.85, 2);
+    expect(parsed.estimatedTimeSeconds).toBe(3600 + 12 * 60 + 30);
+    expect(parsed.filamentChanges).toBe(1);
+    expect(parsed.usedSlots).toEqual([0, 1]);
+    expect(parsed.primeTowerWeightGrams).toBeGreaterThan(0);
+  });
+});

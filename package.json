@@ -17,7 +17,8 @@
     "dist:linux": "bun run build:desktop && electron-builder --linux",
     "preview": "vite preview",
     "clean": "rm -rf dist dist-electron release",
-    "lint": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit"
+    "lint": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "bun test"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
