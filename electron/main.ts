@@ -24,7 +24,13 @@ import {
   sendMoonrakerGcode,
   uploadMoonrakerFile,
 } from './moonrakerApi';
-import { detectOrcaCli } from './orcaEngine';
+import {
+  detectOrcaCli,
+  installProfilesToOrca,
+  openModelInOrcaGui,
+  sliceWithOrcaCli,
+  type OrcaSliceCliRequest,
+} from './orcaEngine';
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -290,6 +296,23 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('orca:detect', (_event, customPath?: string) => detectOrcaCli(customPath));
+  ipcMain.handle('orca:slice-cli', (_event, req: OrcaSliceCliRequest) => sliceWithOrcaCli(req));
+  ipcMain.handle(
+    'orca:install-profiles',
+    (
+      _event,
+      payload: {
+        machines: Array<{ fileName: string; content: string }>;
+        processes: Array<{ fileName: string; content: string }>;
+        filaments: Array<{ fileName: string; content: string }>;
+      }
+    ) => installProfilesToOrca(payload)
+  );
+  ipcMain.handle(
+    'orca:open-gui',
+    (_event, options: { executablePath: string; modelBytes: Uint8Array; fileName: string }) =>
+      openModelInOrcaGui(options)
+  );
   ipcMain.handle('agent:ollama-models', (_event, baseUrl?: string) => listOllamaModels(baseUrl));
   ipcMain.handle(
     'agent:chat',

@@ -61,10 +61,39 @@ export interface ElectronBridgeAPI {
   }) => Promise<{ ok: boolean; message: string }>;
   detectOrcaCli: (customPath?: string) => Promise<{
     detected: boolean;
+    bundled: boolean;
     executablePath: string;
     version: string;
     engineLabel: string;
+    userProfilesDir: string;
   }>;
+  sliceWithOrcaCli: (req: {
+    executablePath: string;
+    modelBytes: Uint8Array;
+    modelFileName: string;
+    machineJson: string;
+    processJson: string;
+    filamentJsons: string[];
+    filamentColors: string[];
+    bedTypeName: string;
+  }) => Promise<{
+    ok: boolean;
+    gcode?: string;
+    threeMfBytes?: Uint8Array;
+    sliceInfoXml?: string;
+    stdout?: string;
+    error?: string;
+  }>;
+  installOrcaProfiles: (payload: {
+    machines: Array<{ fileName: string; content: string }>;
+    processes: Array<{ fileName: string; content: string }>;
+    filaments: Array<{ fileName: string; content: string }>;
+  }) => Promise<{ ok: boolean; targetDir: string; installedCount: number; error?: string }>;
+  openInOrcaGui: (options: {
+    executablePath: string;
+    modelBytes: Uint8Array;
+    fileName: string;
+  }) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
   listOllamaModels: (baseUrl?: string) => Promise<{
     online: boolean;
     models: string[];
@@ -106,6 +135,9 @@ const api: ElectronBridgeAPI = {
   sendMoonrakerGcode: (ip, script, port) => ipcRenderer.invoke('moonraker:gcode', ip, script, port),
   uploadMoonrakerFile: (payload) => ipcRenderer.invoke('moonraker:upload', payload),
   detectOrcaCli: (customPath) => ipcRenderer.invoke('orca:detect', customPath),
+  sliceWithOrcaCli: (req) => ipcRenderer.invoke('orca:slice-cli', req),
+  installOrcaProfiles: (payload) => ipcRenderer.invoke('orca:install-profiles', payload),
+  openInOrcaGui: (options) => ipcRenderer.invoke('orca:open-gui', options),
   listOllamaModels: (baseUrl) => ipcRenderer.invoke('agent:ollama-models', baseUrl),
   chatLocalLlm: (config, messages) => ipcRenderer.invoke('agent:chat', config, messages),
   startRtspCamera: (rtspUrl) => ipcRenderer.invoke('camera:start-rtsp', rtspUrl),

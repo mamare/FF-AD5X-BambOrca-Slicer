@@ -14,8 +14,22 @@ export type FilamentMaterial =
   | 'ABS'
   | 'ASA';
 
-export type InfillPattern = 'gyroid' | 'grid' | 'rectilinear' | 'triangles' | 'honeycomb';
+export type InfillPattern =
+  | 'gyroid'
+  | 'crosshatch'
+  | 'grid'
+  | 'rectilinear'
+  | 'triangles'
+  | 'honeycomb'
+  | 'adaptivecubic'
+  | 'lightning';
 export type SupportType = 'tree' | 'normal';
+export type SupportStyle = 'tree_organic' | 'tree_slim' | 'tree_strong' | 'grid' | 'snug';
+export type WallGenerator = 'arachne' | 'classic';
+export type WallOrder = 'inner/outer' | 'outer/inner' | 'inner/outer/inner';
+export type ScarfSeamMode = 'none' | 'contour' | 'contour_and_hole';
+export type IroningType = 'no_ironing' | 'top' | 'all_solid';
+export type SurfacePattern = 'monotonic' | 'monotonicline' | 'concentric' | 'hilbertcurve';
 export type BrimType = 'none' | 'outer_only' | 'outer_and_inner' | 'skirt';
 export type SeamPosition = 'aligned' | 'back' | 'nearest' | 'random';
 export type PreviewColorMode = 'line_type' | 'filament' | 'speed';
@@ -56,7 +70,7 @@ export interface FlushSettings {
   flushIntoInfill: boolean;
   flushIntoSupport: boolean;
   flushIntoObject: boolean;
-  retractBeforeCutMm: number; // 0 in stock, 14-18mm in Z-Mod/QuickSwap
+  retractBeforeCutMm: number; // 0 in stock, 16-20mm in Z-Mod/QuickSwap
   earlyNozzlePark: boolean;
   enablePrimeTower: boolean;
   primeTowerWidth: number; // mm
@@ -69,29 +83,53 @@ export interface FlushSettings {
 
 export interface ProcessSettings {
   presetName: string;
+  // Quality (Orca)
   layerHeight: number;
   firstLayerHeight: number;
   lineWidth: number;
+  wallGenerator: WallGenerator;
+  wallOrder: WallOrder;
+  preciseWall: boolean;
+  seamPosition: SeamPosition;
+  seamScarf: ScarfSeamMode;
+  elephantFootCompensation: number;
+  xyContourCompensation: number;
+  xyHoleCompensation: number;
+  ironingType: IroningType;
+  adaptiveLayerHeight: boolean;
+  // Strength (Orca)
   wallLoops: number;
   topShellLayers: number;
   bottomShellLayers: number;
+  topSurfacePattern: SurfacePattern;
   sparseInfillDensity: number;
   sparseInfillPattern: InfillPattern;
+  // Speed & Accel (Orca CoreXY)
+  firstLayerSpeed: number;
   outerWallSpeed: number;
   innerWallSpeed: number;
   sparseInfillSpeed: number;
+  bridgeSpeed: number;
   travelSpeed: number;
   overhangSlowdown: boolean; // AD5X has no auxiliary part fan!
+  overhangSpeed25: number;
+  overhangSpeed50: number;
+  overhangSpeed75: number;
   normalAccel: number;
   outerWallAccel: number;
+  squareCornerVelocity: number;
+  // Support (Orca Tree/Normal)
   enableSupport: boolean;
   supportType: SupportType;
+  supportStyle: SupportStyle;
   supportThresholdAngle: number;
+  supportTopZDistance: number;
+  supportInterfaceLayers: number;
+  supportOnBuildPlateOnly: boolean;
+  // Adhesion & Others
   brimType: BrimType;
   brimWidth: number;
   zHopHeight: number;
-  seamPosition: SeamPosition;
-  adaptiveLayerHeight: boolean;
   enableKamp: boolean; // Z-Mod adaptive bed mesh
   levelingBeforePrint: boolean;
   flowCalibrationOnStart: boolean;
@@ -135,6 +173,7 @@ export interface SceneModel {
   scale: [number, number, number];
   slotIndex: 0 | 1 | 2 | 3;
   colorBands: ColorHeightBand[];
+  faceSlotMap?: Record<number, 0 | 1 | 2 | 3>; // Per-triangle 3D painted IFS channel
   visible: boolean;
   isCalibration?: boolean;
   calibrationMeta?: CalibrationMeta;
@@ -178,6 +217,7 @@ export interface SliceResult {
   totalLayers: number;
   gcode: string;
   gcodeLines: number;
+  orca3mfBytes?: Uint8Array;
   estimatedTimeSeconds: number;
   totalWeightGrams: number;
   modelWeightGrams: number;
@@ -346,10 +386,39 @@ export interface ElectronBridgeAPI {
   }) => Promise<{ ok: boolean; message: string }>;
   detectOrcaCli: (customPath?: string) => Promise<{
     detected: boolean;
+    bundled: boolean;
     executablePath: string;
     version: string;
     engineLabel: string;
+    userProfilesDir: string;
   }>;
+  sliceWithOrcaCli: (req: {
+    executablePath: string;
+    modelBytes: Uint8Array;
+    modelFileName: string;
+    machineJson: string;
+    processJson: string;
+    filamentJsons: string[];
+    filamentColors: string[];
+    bedTypeName: string;
+  }) => Promise<{
+    ok: boolean;
+    gcode?: string;
+    threeMfBytes?: Uint8Array;
+    sliceInfoXml?: string;
+    stdout?: string;
+    error?: string;
+  }>;
+  installOrcaProfiles: (payload: {
+    machines: Array<{ fileName: string; content: string }>;
+    processes: Array<{ fileName: string; content: string }>;
+    filaments: Array<{ fileName: string; content: string }>;
+  }) => Promise<{ ok: boolean; targetDir: string; installedCount: number; error?: string }>;
+  openInOrcaGui: (options: {
+    executablePath: string;
+    modelBytes: Uint8Array;
+    fileName: string;
+  }) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
   listOllamaModels: (baseUrl?: string) => Promise<{
     online: boolean;
     models: string[];

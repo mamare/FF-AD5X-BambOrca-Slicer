@@ -24,10 +24,16 @@ import type {
   FlushSettings,
   IfsSlot,
   InfillPattern,
+  IroningType,
   NozzleSize,
   ProcessSettings,
+  ScarfSeamMode,
   SceneModel,
+  SupportStyle,
   SupportType,
+  SurfacePattern,
+  WallGenerator,
+  WallOrder,
 } from '../types/slicer';
 
 interface PrepareSidebarProps {
@@ -36,6 +42,10 @@ interface PrepareSidebarProps {
   plateType: BuildPlateType;
   onPlateTypeChange: (p: BuildPlateType) => void;
   firmwareMode: FirmwareMode;
+  orcaEngineLabel: string;
+  orcaEngineReady: boolean;
+  useOrcaEngine: boolean;
+  onToggleUseOrcaEngine: (v: boolean) => void;
   slots: IfsSlot[];
   onUpdateSlot: (toolIndex: 0 | 1 | 2 | 3, patch: Partial<IfsSlot>) => void;
   onOpenFlushModal: () => void;
@@ -58,6 +68,10 @@ export function PrepareSidebar({
   plateType,
   onPlateTypeChange,
   firmwareMode,
+  orcaEngineLabel,
+  orcaEngineReady,
+  useOrcaEngine,
+  onToggleUseOrcaEngine,
   slots,
   onUpdateSlot,
   onOpenFlushModal,
@@ -86,12 +100,12 @@ export function PrepareSidebar({
   ];
 
   return (
-    <aside className="w-[336px] shrink-0 h-full bg-[#1b1e24] border-r border-[#2b303a] flex flex-col overflow-hidden">
+    <aside className="w-[348px] shrink-0 h-full bg-[#1b1e24] border-r border-[#2b303a] flex flex-col overflow-hidden">
       {/* Printer & Plate Block */}
-      <div className="p-3 border-b border-[#2b303a] space-y-2.5 bg-[#1e2128]">
+      <div className="p-3 border-b border-[#2b303a] space-y-2 bg-[#1e2128]">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-[#8c95a6]">
-            Impressora
+            Impressora & Motor C++
           </span>
           <span className="text-[10px] font-mono-num text-[#00c978] bg-[#00b36b]/15 px-1.5 py-0.5 rounded">
             220×220×220 CoreXY
@@ -127,6 +141,23 @@ export function PrepareSidebar({
             </option>
           ))}
         </select>
+
+        {/* Embedded Autonomous Orca C++ Engine Switch */}
+        <label className="flex items-center justify-between gap-2 bg-[#14161a] border border-[#2d3340] rounded px-2.5 py-1.5 text-[11px] cursor-pointer">
+          <span className="truncate text-[#cbd5e1]" title={orcaEngineLabel}>
+            <span className={orcaEngineReady ? 'text-[#34d399] font-semibold' : 'text-[#9aa3b2]'}>
+              {orcaEngineReady ? '● ' : '○ '}
+              {orcaEngineLabel}
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            checked={useOrcaEngine && orcaEngineReady}
+            disabled={!orcaEngineReady}
+            onChange={(e) => onToggleUseOrcaEngine(e.target.checked)}
+            className="accent-[#00b36b] cursor-pointer disabled:opacity-40"
+          />
+        </label>
       </div>
 
       {/* Scrollable Body */}
@@ -453,13 +484,43 @@ export function PrepareSidebar({
                   max={0.95}
                   onChange={(v) => onUpdateProcess({ lineWidth: v })}
                 />
-                <ToggleRow
-                  label="Altura de camada adaptativa"
-                  checked={process.adaptiveLayerHeight}
-                  onChange={(c) => onUpdateProcess({ adaptiveLayerHeight: c })}
-                />
                 <div className="flex items-center justify-between">
-                  <span className="text-[#b6bfce]">Posição da costura (Seam)</span>
+                  <span className="text-[#b6bfce] text-[11px]">Gerador de paredes</span>
+                  <select
+                    value={process.wallGenerator}
+                    onChange={(e) => onUpdateProcess({ wallGenerator: e.target.value as WallGenerator })}
+                    className="bg-[#14161a] border border-[#323846] rounded px-2 py-1 text-[11px] text-white"
+                  >
+                    <option value="arachne">Arachne (Recomendado)</option>
+                    <option value="classic">Clássico</option>
+                  </select>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#b6bfce] text-[11px]">Ordem de paredes</span>
+                  <select
+                    value={process.wallOrder}
+                    onChange={(e) => onUpdateProcess({ wallOrder: e.target.value as WallOrder })}
+                    className="bg-[#14161a] border border-[#323846] rounded px-2 py-1 text-[11px] text-white"
+                  >
+                    <option value="inner/outer">Interna / Externa</option>
+                    <option value="outer/inner">Externa / Interna</option>
+                    <option value="inner/outer/inner">Interna / Externa / Interna</option>
+                  </select>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#b6bfce] text-[11px]">Costura Scarf Seam</span>
+                  <select
+                    value={process.seamScarf}
+                    onChange={(e) => onUpdateProcess({ seamScarf: e.target.value as ScarfSeamMode })}
+                    className="bg-[#14161a] border border-[#323846] rounded px-2 py-1 text-[11px] text-white"
+                  >
+                    <option value="none">Desligada</option>
+                    <option value="contour">Contorno (Invisível)</option>
+                    <option value="contour_and_hole">Contorno + Furos</option>
+                  </select>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#b6bfce] text-[11px]">Posição da costura</span>
                   <select
                     value={process.seamPosition}
                     onChange={(e) =>
@@ -473,6 +534,44 @@ export function PrepareSidebar({
                     <option value="random">Aleatória</option>
                   </select>
                 </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#b6bfce] text-[11px]">Ironing (Alisamento)</span>
+                  <select
+                    value={process.ironingType}
+                    onChange={(e) => onUpdateProcess({ ironingType: e.target.value as IroningType })}
+                    className="bg-[#14161a] border border-[#323846] rounded px-2 py-1 text-[11px] text-white"
+                  >
+                    <option value="no_ironing">Desligado</option>
+                    <option value="top">Superfícies de Topo</option>
+                    <option value="all_solid">Todas Camadas Sólidas</option>
+                  </select>
+                </div>
+                <NumberRow
+                  label="Compens. Pé de Elefante (mm)"
+                  value={process.elephantFootCompensation}
+                  step={0.05}
+                  min={0}
+                  max={0.5}
+                  onChange={(v) => onUpdateProcess({ elephantFootCompensation: v })}
+                />
+                <NumberRow
+                  label="Compensação XY Furos (mm)"
+                  value={process.xyHoleCompensation}
+                  step={0.02}
+                  min={-0.3}
+                  max={0.3}
+                  onChange={(v) => onUpdateProcess({ xyHoleCompensation: v })}
+                />
+                <ToggleRow
+                  label="Parede precisa (Precise Wall)"
+                  checked={process.preciseWall}
+                  onChange={(c) => onUpdateProcess({ preciseWall: c })}
+                />
+                <ToggleRow
+                  label="Altura de camada adaptativa"
+                  checked={process.adaptiveLayerHeight}
+                  onChange={(c) => onUpdateProcess({ adaptiveLayerHeight: c })}
+                />
               </>
             )}
 
@@ -502,6 +601,19 @@ export function PrepareSidebar({
                   max={10}
                   onChange={(v) => onUpdateProcess({ bottomShellLayers: Math.round(v) })}
                 />
+                <div className="flex items-center justify-between">
+                  <span className="text-[#b6bfce] text-[11px]">Superfície de topo</span>
+                  <select
+                    value={process.topSurfacePattern}
+                    onChange={(e) => onUpdateProcess({ topSurfacePattern: e.target.value as SurfacePattern })}
+                    className="bg-[#14161a] border border-[#323846] rounded px-2 py-1 text-[11px] text-white"
+                  >
+                    <option value="monotonicline">Monotonic Line</option>
+                    <option value="monotonic">Monotonic</option>
+                    <option value="concentric">Concêntrico</option>
+                    <option value="hilbertcurve">Curva de Hilbert</option>
+                  </select>
+                </div>
                 <NumberRow
                   label="Preenchimento (%)"
                   value={process.sparseInfillDensity}
@@ -511,7 +623,7 @@ export function PrepareSidebar({
                   onChange={(v) => onUpdateProcess({ sparseInfillDensity: Math.round(v) })}
                 />
                 <div className="flex items-center justify-between">
-                  <span className="text-[#b6bfce]">Padrão de preenchimento</span>
+                  <span className="text-[#b6bfce] text-[11px]">Padrão de preenchimento</span>
                   <select
                     value={process.sparseInfillPattern}
                     onChange={(e) =>
@@ -519,11 +631,14 @@ export function PrepareSidebar({
                     }
                     className="bg-[#14161a] border border-[#323846] rounded px-2 py-1 text-[11px] text-white"
                   >
-                    <option value="gyroid">Gyroid (Recomendado)</option>
+                    <option value="gyroid">Gyroid (Sem colisão)</option>
+                    <option value="crosshatch">Cross Hatch (Orca Pro)</option>
+                    <option value="adaptivecubic">Adaptive Cubic</option>
                     <option value="grid">Grid</option>
                     <option value="rectilinear">Retilíneo</option>
                     <option value="triangles">Triângulos</option>
                     <option value="honeycomb">Colmeia</option>
+                    <option value="lightning">Lightning (Econômico)</option>
                   </select>
                 </div>
               </>
@@ -531,6 +646,14 @@ export function PrepareSidebar({
 
             {procTab === 'speed' && (
               <>
+                <NumberRow
+                  label="1ª Camada (mm/s)"
+                  value={process.firstLayerSpeed}
+                  step={5}
+                  min={15}
+                  max={120}
+                  onChange={(v) => onUpdateProcess({ firstLayerSpeed: v })}
+                />
                 <NumberRow
                   label="Parede externa (mm/s)"
                   value={process.outerWallSpeed}
@@ -556,6 +679,14 @@ export function PrepareSidebar({
                   onChange={(v) => onUpdateProcess({ sparseInfillSpeed: v })}
                 />
                 <NumberRow
+                  label="Pontes / Bridge (mm/s)"
+                  value={process.bridgeSpeed}
+                  step={5}
+                  min={15}
+                  max={120}
+                  onChange={(v) => onUpdateProcess({ bridgeSpeed: v })}
+                />
+                <NumberRow
                   label="Viagem CoreXY (mm/s)"
                   value={process.travelSpeed}
                   step={20}
@@ -571,11 +702,58 @@ export function PrepareSidebar({
                   max={20000}
                   onChange={(v) => onUpdateProcess({ normalAccel: v })}
                 />
+                <NumberRow
+                  label="Aceleração externa (mm/s²)"
+                  value={process.outerWallAccel}
+                  step={500}
+                  min={1000}
+                  max={12000}
+                  onChange={(v) => onUpdateProcess({ outerWallAccel: v })}
+                />
+                <NumberRow
+                  label="Square Corner Vel / SCV (mm/s)"
+                  value={process.squareCornerVelocity}
+                  step={1}
+                  min={3}
+                  max={15}
+                  onChange={(v) => onUpdateProcess({ squareCornerVelocity: v })}
+                />
                 <ToggleRow
-                  label="Desacelerar em overhangs (AD5X s/ fan aux)"
+                  label="Desacelerar em overhangs (AD5X)"
                   checked={process.overhangSlowdown}
                   onChange={(c) => onUpdateProcess({ overhangSlowdown: c })}
                 />
+                {process.overhangSlowdown && (
+                  <div className="grid grid-cols-3 gap-1.5 bg-[#14161a] p-2 rounded border border-[#2b303a] text-[10px]">
+                    <label className="space-y-0.5">
+                      <span className="text-[#8c95a6]">25–50%</span>
+                      <input
+                        type="number"
+                        value={process.overhangSpeed25}
+                        onChange={(e) => onUpdateProcess({ overhangSpeed25: Number(e.target.value) || 50 })}
+                        className="w-full bg-[#1b1f27] border border-[#323846] rounded px-1.5 py-0.5 font-mono-num text-white"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[#8c95a6]">50–75%</span>
+                      <input
+                        type="number"
+                        value={process.overhangSpeed50}
+                        onChange={(e) => onUpdateProcess({ overhangSpeed50: Number(e.target.value) || 30 })}
+                        className="w-full bg-[#1b1f27] border border-[#323846] rounded px-1.5 py-0.5 font-mono-num text-white"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[#8c95a6]">75–100%</span>
+                      <input
+                        type="number"
+                        value={process.overhangSpeed75}
+                        onChange={(e) => onUpdateProcess({ overhangSpeed75: Number(e.target.value) || 18 })}
+                        className="w-full bg-[#1b1f27] border border-[#323846] rounded px-1.5 py-0.5 font-mono-num text-white"
+                      />
+                    </label>
+                  </div>
+                )}
               </>
             )}
 
@@ -587,14 +765,28 @@ export function PrepareSidebar({
                   onChange={(c) => onUpdateProcess({ enableSupport: c })}
                 />
                 <div className="flex items-center justify-between">
-                  <span className="text-[#b6bfce]">Tipo de suporte</span>
+                  <span className="text-[#b6bfce] text-[11px]">Tipo de suporte</span>
                   <select
                     value={process.supportType}
                     onChange={(e) => onUpdateProcess({ supportType: e.target.value as SupportType })}
                     className="bg-[#14161a] border border-[#323846] rounded px-2 py-1 text-[11px] text-white"
                   >
-                    <option value="tree">Árvore (Orgânico)</option>
-                    <option value="normal">Normal (Grade)</option>
+                    <option value="tree">Árvore (Tree Auto)</option>
+                    <option value="normal">Normal (Auto)</option>
+                  </select>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[#b6bfce] text-[11px]">Estilo Orca</span>
+                  <select
+                    value={process.supportStyle}
+                    onChange={(e) => onUpdateProcess({ supportStyle: e.target.value as SupportStyle })}
+                    className="bg-[#14161a] border border-[#323846] rounded px-2 py-1 text-[11px] text-white"
+                  >
+                    <option value="tree_organic">Árvore Orgânica</option>
+                    <option value="tree_slim">Árvore Fina (Slim)</option>
+                    <option value="tree_strong">Árvore Forte</option>
+                    <option value="snug">Justo (Snug)</option>
+                    <option value="grid">Grade (Grid)</option>
                   </select>
                 </div>
                 <NumberRow
@@ -604,6 +796,27 @@ export function PrepareSidebar({
                   min={15}
                   max={65}
                   onChange={(v) => onUpdateProcess({ supportThresholdAngle: v })}
+                />
+                <NumberRow
+                  label="Distância Z Topo (mm)"
+                  value={process.supportTopZDistance}
+                  step={0.02}
+                  min={0.08}
+                  max={0.4}
+                  onChange={(v) => onUpdateProcess({ supportTopZDistance: v })}
+                />
+                <NumberRow
+                  label="Camadas de interface"
+                  value={process.supportInterfaceLayers}
+                  step={1}
+                  min={0}
+                  max={5}
+                  onChange={(v) => onUpdateProcess({ supportInterfaceLayers: Math.round(v) })}
+                />
+                <ToggleRow
+                  label="Suporte somente na mesa PEI"
+                  checked={process.supportOnBuildPlateOnly}
+                  onChange={(c) => onUpdateProcess({ supportOnBuildPlateOnly: c })}
                 />
               </>
             )}

@@ -53,6 +53,17 @@ interface DevicePanelProps {
   statusLog: string;
   livePolling: boolean;
   onToggleLivePolling: (v: boolean) => void;
+  orcaEngine: {
+    detected: boolean;
+    bundled: boolean;
+    executablePath: string;
+    version: string;
+    label: string;
+  };
+  useOrcaEngine: boolean;
+  onToggleUseOrcaEngine: (v: boolean) => void;
+  onRefreshOrcaEngine: (customPath?: string) => Promise<void>;
+  onInstallOrcaProfiles: () => Promise<void>;
 }
 
 const ZMOD_STEPS = [
@@ -96,12 +107,16 @@ export function DevicePanel({
   statusLog,
   livePolling,
   onToggleLivePolling,
+  orcaEngine,
+  useOrcaEngine,
+  onToggleUseOrcaEngine,
+  onRefreshOrcaEngine,
+  onInstallOrcaProfiles,
 }: DevicePanelProps) {
   const [discovering, setDiscovering] = useState(false);
   const [discovered, setDiscovered] = useState<Array<{ ip: string; name: string; serialNumber: string }>>([]);
   const [scanningPorts, setScanningPorts] = useState(false);
   const [portResults, setPortResults] = useState<Array<{ port: number; label: string; open: boolean }>>([]);
-  const [orcaInfo, setOrcaInfo] = useState<{ detected: boolean; version: string; label: string } | null>(null);
   const [slotMap, setSlotMap] = useState<Record<number, number>>({ 0: 1, 1: 2, 2: 3, 3: 4 });
   const [showMacroPreview, setShowMacroPreview] = useState(false);
   const [consoleCmd, setConsoleCmd] = useState('');
@@ -148,19 +163,7 @@ export function DevicePanel({
   };
 
   const handleDetectOrca = async () => {
-    if (window.electronAPI?.detectOrcaCli) {
-      const res = await window.electronAPI.detectOrcaCli(connection.orcaCliPath || undefined);
-      setOrcaInfo({ detected: res.detected, version: res.version, label: res.engineLabel });
-      if (res.detected && res.executablePath) {
-        onUpdateConnection({ orcaCliPath: res.executablePath });
-      }
-    } else {
-      setOrcaInfo({
-        detected: false,
-        version: '',
-        label: 'Execute como app desktop Windows (.exe) para detectar OrcaSlicer CLI local.',
-      });
-    }
+    await onRefreshOrcaEngine(connection.orcaCliPath || undefined);
   };
 
   const handlePickOrcaExe = async () => {
@@ -168,8 +171,7 @@ export function DevicePanel({
     const picked = await window.electronAPI.pickExecutableDialog();
     if (picked) {
       onUpdateConnection({ orcaCliPath: picked });
-      const res = await window.electronAPI.detectOrcaCli(picked);
-      setOrcaInfo({ detected: res.detected, version: res.version, label: res.engineLabel });
+      await onRefreshOrcaEngine(picked);
     }
   };
 
@@ -765,21 +767,53 @@ export function DevicePanel({
             )}
           </div>
 
-          {/* Right: OrcaSlicer CLI Engine + Job History */}
+          {/* Right: Autonomous Embedded Orca C++ Engine + Job History */}
           <div className="lg:col-span-5 space-y-5">
             <div className="bg-[#1b1e24] border border-[#2f3542] rounded-xl p-5 space-y-3">
-              <div className="flex items-center gap-2">
-                <Cpu className="w-4 h-4 text-[#38bdf8]" />
-                <h3 className="text-[13px] font-bold text-white">Motor de Fatiamento Externo (OrcaSlicer CLI)</h3>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Cpu className="w-4 h-4 text-[#00c978]" />
+                  <h3 className="text-[13px] font-bold text-white">Motor de Fatiamento C++ (Orca Embutido)</h3>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                    orcaEngine.bundled
+                      ? 'bg-[#00b36b]/20 text-[#34d399] border border-[#00b36b]/40'
+                      : orcaEngine.detected
+                        ? 'bg-[#38bdf8]/15 text-[#7dd3fc] border border-[#38bdf8]/35'
+                        : 'bg-[#2a2f3a] text-[#9aa3b2]'
+                  }`}
+                >
+                  {orcaEngine.bundled
+                    ? '100% Autônomo'
+                    : orcaEngine.detected
+                      ? 'Externo Detectado'
+                      : 'Motor Nativo'}
+                </span>
               </div>
               <p className="text-[11px] text-[#9aa3b2]">
-                Vincule o <code>orca-slicer.exe</code> do Windows para exportar/fatiar com nossos perfis confiáveis
-                AD5X Z-Mod + QuickSwap-5X (além do motor nativo instantâneo).
+                O BambOrca já traz o motor <strong>OrcaSlicer C++ v2.5.4</strong> embutido dentro da instalação
+                (Arachne, Suporte Árvore Orgânico, Costura Scarf, Ironing e <code>.gcode.3mf</code> real) — sem depender
+                de instalar o Orca separado!
               </p>
+
+              <label className="flex items-center justify-between p-2.5 rounded-lg bg-[#14161a] border border-[#2a2f3a] text-[11px] cursor-pointer">
+                <div>
+                  <div className="font-semibold text-white">Usar Motor Orca C++ ao Fatiar</div>
+                  <div className="text-[10px] text-[#8c95a6]">{orcaEngine.label}</div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={useOrcaEngine}
+                  onChange={(e) => onToggleUseOrcaEngine(e.target.checked)}
+                  className="accent-[#00b36b] w-4 h-4"
+                />
+              </label>
+
               <div className="flex items-center gap-1.5">
                 <input
                   type="text"
-                  placeholder="C:\Program Files\OrcaSlicer\orca-slicer.exe"
+                  placeholder="Automático (resources\orca-engine\orca-slicer.exe)"
                   value={connection.orcaCliPath}
                   onChange={(e) => onUpdateConnection({ orcaCliPath: e.target.value })}
                   className="flex-1 bg-[#131519] border border-[#323846] rounded px-2.5 py-1.5 text-[11px] font-mono-num text-white"
@@ -787,28 +821,26 @@ export function DevicePanel({
                 <button
                   onClick={handlePickOrcaExe}
                   className="p-1.5 rounded bg-[#252932] hover:bg-[#313744] border border-[#353b48] text-[#cbd5e1] cursor-pointer"
-                  title="Procurar executável"
+                  title="Escolher outro executável (opcional)"
                 >
                   <FolderSearch className="w-4 h-4" />
                 </button>
               </div>
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <button
                   onClick={handleDetectOrca}
                   className="px-3 py-1 rounded bg-[#252932] hover:bg-[#313744] text-[11px] text-white cursor-pointer"
                 >
-                  Detectar Automaticamente
+                  Re-detectar Motor
                 </button>
-                {orcaInfo && (
-                  <span
-                    className={`text-[11px] flex items-center gap-1 ${
-                      orcaInfo.detected ? 'text-[#34d399]' : 'text-[#9aa3b2]'
-                    }`}
-                  >
-                    {orcaInfo.detected && <CheckCircle2 className="w-3.5 h-3.5" />}
-                    <span>{orcaInfo.label}</span>
-                  </span>
-                )}
+                <button
+                  onClick={() => void onInstallOrcaProfiles()}
+                  className="px-3 py-1 rounded bg-[#00b36b]/15 hover:bg-[#00b36b]/25 border border-[#00b36b]/40 text-[11px] text-[#34d399] font-medium cursor-pointer flex items-center gap-1"
+                  title="Instala os perfis verificados FF-AD5X BambOrca também na pasta do OrcaSlicer instalado no Windows"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>Sincronizar Perfis no Orca</span>
+                </button>
               </div>
             </div>
 

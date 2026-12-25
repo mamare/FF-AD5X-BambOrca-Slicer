@@ -5,6 +5,7 @@ import {
   Copy,
   Crosshair,
   FolderOpen,
+  LayoutGrid,
   Layers,
   Maximize2,
   Move,
@@ -12,11 +13,14 @@ import {
   Pause,
   Play,
   RotateCw,
+  Scissors,
+  SquareDashedBottom,
   Trash2,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { AD5X_SPECS } from '../data/ad5xPresets';
 import type {
   AppTab,
@@ -36,7 +40,10 @@ interface Viewport3DProps {
   onUpdateModel: (id: string, patch: Partial<SceneModel>) => void;
   onDuplicateModel: (id: string) => void;
   onDeleteModel: (id: string) => void;
+  onAutoArrange: () => void;
+  onCutModelAtZ: (id: string, cutZ: number) => void;
   onImportModel: () => void;
+  onDropFiles: (files: FileList) => void;
   onAddSampleModel: (preset: 'ad5x_badge_4color' | 'calibration_cube' | 'benchy_block' | 'ifs_keychain') => void;
   slots: IfsSlot[];
   flush: FlushSettings;
@@ -58,6 +65,8 @@ const LINE_TYPE_COLORS: Record<LineType, number> = {
   travel: 0x64748b,
 };
 
+type PrepareTool = 'none' | 'move' | 'rotate' | 'scale' | 'lay_on_face' | 'cut' | 'paint';
+
 function createAD5XBedTexture(): THREE.CanvasTexture {
   const size = 1024;
   const canvas = document.createElement('canvas');
@@ -65,11 +74,9 @@ function createAD5XBedTexture(): THREE.CanvasTexture {
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
 
-  // Textured PEI dark graphite base
   ctx.fillStyle = '#1f232a';
   ctx.fillRect(0, 0, size, size);
 
-  // Subtle PEI grain
   ctx.fillStyle = 'rgba(255,255,255,0.025)';
   for (let i = 0; i < 6500; i++) {
     const x = (i * 73) % size;
@@ -77,7 +84,6 @@ function createAD5XBedTexture(): THREE.CanvasTexture {
     ctx.fillRect(x, y, 2, 2);
   }
 
-  // 10mm minor grid (22 cells across 220mm)
   const cell = size / 22;
   ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
   ctx.lineWidth = 1;
@@ -93,7 +99,6 @@ function createAD5XBedTexture(): THREE.CanvasTexture {
     ctx.stroke();
   }
 
-  // Major 50mm grid & center crosshair
   ctx.strokeStyle = 'rgba(0, 179, 107, 0.28)';
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -103,19 +108,16 @@ function createAD5XBedTexture(): THREE.CanvasTexture {
   ctx.lineTo(size, size / 2);
   ctx.stroke();
 
-  // Outer perimeter border
   ctx.strokeStyle = 'rgba(0, 179, 107, 0.65)';
   ctx.lineWidth = 6;
   ctx.strokeRect(4, 4, size - 8, size - 8);
 
-  // Rear purge chute marker (top of texture = Y=220 rear)
   ctx.fillStyle = 'rgba(245, 158, 11, 0.18)';
   ctx.fillRect(28, 14, 210, 32);
   ctx.fillStyle = '#f59e0b';
   ctx.font = 'bold 17px monospace';
   ctx.fillText('CORTADOR / CALHA IFS', 42, 36);
 
-  // Front Flashforge AD5X silkscreen branding
   ctx.fillStyle = 'rgba(226, 232, 240, 0.72)';
   ctx.font = 'bold 26px Inter, sans-serif';
   ctx.fillText('FLASHFORGE AD5X', 34, size - 34);
@@ -128,17 +130,22 @@ function createAD5XBedTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/** Colors each triangle vertex according to model's height colorBands or base slotIndex. */
+/** Colors each triangle vertex according to per-face painted map, height colorBands, or base slotIndex. */
 function buildColoredMeshGeometry(model: SceneModel, slots: IfsSlot[]): THREE.BufferGeometry {
   const geo = model.geometry.clone();
   const pos = geo.attributes.position;
   const colors = new Float32Array(pos.count * 3);
   const c = new THREE.Color();
+  const faceMap = model.faceSlotMap;
 
   for (let i = 0; i < pos.count; i++) {
-    const z = pos.getZ(i);
-    let slotIdx = model.slotIndex;
-    if (model.colorBands.length > 0) {
+    const faceIdx = Math.floor(i / 3);
+    let slotIdx: 0 | 1 | 2 | 3 = model.slotIndex;
+
+    if (faceMap && faceMap[faceIdx] !== undefined) {
+      slotIdx = faceMap[faceIdx];
+    } else if (model.colorBands.length > 0) {
+      const z = pos.getZ(i);
       for (const band of model.colorBands) {
         if (z >= band.minZ - 0.01 && z <= band.maxZ + 0.01) {
           slotIdx = band.slotIndex;
@@ -159,7 +166,6 @@ function buildColoredMeshGeometry(model: SceneModel, slots: IfsSlot[]): THREE.Bu
 function speedToColor(speed: number): THREE.Color {
   const t = Math.max(0, Math.min(1, (speed - 40) / 260));
   const color = new THREE.Color();
-  // Blue (slow) -> Emerald (medium) -> Amber -> Red (300mm/s)
   color.setHSL((1 - t) * 0.62, 0.88, 0.54);
   return color;
 }
@@ -172,7 +178,10 @@ export function Viewport3D({
   onUpdateModel,
   onDuplicateModel,
   onDeleteModel,
+  onAutoArrange,
+  onCutModelAtZ,
   onImportModel,
+  onDropFiles,
   onAddSampleModel,
   slots,
   flush,
@@ -185,21 +194,46 @@ export function Viewport3D({
   const mountRef = useRef<HTMLDivElement>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
+  const transformRef = useRef<TransformControls | null>(null);
   const modelsGroupRef = useRef<THREE.Group | null>(null);
   const toolpathGroupRef = useRef<THREE.Group | null>(null);
   const towerMeshRef = useRef<THREE.Mesh | null>(null);
+  const cutPlaneRef = useRef<THREE.Mesh | null>(null);
 
   const [showSampleMenu, setShowSampleMenu] = useState(false);
-  const [activeTool, setActiveTool] = useState<'none' | 'move' | 'rotate' | 'scale' | 'paint'>('none');
+  const [activeTool, setActiveTool] = useState<PrepareTool>('none');
+  const [paintMode, setPaintMode] = useState<'face_bucket' | 'height_band'>('face_bucket');
   const [paintSlot, setPaintSlot] = useState<0 | 1 | 2 | 3>(0);
   const [paintMinZ, setPaintMinZ] = useState(0);
   const [paintMaxZ, setPaintMaxZ] = useState(5);
+  const [cutZ, setCutZ] = useState(6);
   const [moveRatio, setMoveRatio] = useState(1);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
 
   const selectedModel = models.find((m) => m.id === selectedModelId) ?? null;
 
-  // Initialize Three.js WebGL Studio Scene once
+  // Keep latest values in refs for Three.js pointer & gizmo callbacks
+  const latestRef = useRef({
+    activeTool,
+    paintMode,
+    paintSlot,
+    models,
+    selectedModelId,
+    onSelectModel,
+    onUpdateModel,
+  });
+  latestRef.current = {
+    activeTool,
+    paintMode,
+    paintSlot,
+    models,
+    selectedModelId,
+    onSelectModel,
+    onUpdateModel,
+  };
+
+  // Initialize Three.js WebGL Studio Scene + Interactive TransformControls Gizmo once
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
@@ -228,12 +262,46 @@ export function Viewport3D({
     controls.dampingFactor = 0.08;
     controls.target.set(0, 22, 0);
     controls.maxPolarAngle = Math.PI * 0.495;
-    controls.minDistance = 55;
+    controls.minDistance = 45;
     controls.maxDistance = 680;
     controls.update();
     controlsRef.current = controls;
 
-    // Industrial studio lighting
+    // Interactive 3D TransformControls Gizmo (Move / Rotate / Scale right on the mesh!)
+    const transform = new TransformControls(camera, renderer.domElement);
+    transform.setSpace('world');
+    transform.setSize(0.85);
+    scene.add(transform.getHelper());
+    transformRef.current = transform;
+
+    transform.addEventListener('dragging-changed', (ev) => {
+      controls.enabled = !ev.value;
+      if (!ev.value && transform.object) {
+        const obj = transform.object;
+        const mid = String(obj.userData.modelId || '');
+        if (mid) {
+          latestRef.current.onUpdateModel(mid, {
+            position: [
+              Number(obj.position.x.toFixed(1)),
+              Number(obj.position.y.toFixed(1)),
+              Number(Math.max(0, obj.position.z).toFixed(1)),
+            ],
+            rotation: [
+              Math.round(THREE.MathUtils.radToDeg(obj.rotation.x)),
+              Math.round(THREE.MathUtils.radToDeg(obj.rotation.y)),
+              Math.round(THREE.MathUtils.radToDeg(obj.rotation.z)),
+            ],
+            scale: [
+              Number(Math.max(0.1, obj.scale.x).toFixed(2)),
+              Number(Math.max(0.1, obj.scale.y).toFixed(2)),
+              Number(Math.max(0.1, obj.scale.z).toFixed(2)),
+            ],
+          });
+        }
+      }
+    });
+
+    // Studio lighting
     scene.add(new THREE.AmbientLight(0xdbe4f0, 0.72));
     const keyLight = new THREE.DirectionalLight(0xffffff, 1.05);
     keyLight.position.set(140, 260, 180);
@@ -244,12 +312,11 @@ export function Viewport3D({
     rimLight.position.set(-180, 140, -140);
     scene.add(rimLight);
 
-    // Printer Z-up root group (rotate -90deg around X so +Z is UP!)
+    // Printer Z-up root group
     const printerRoot = new THREE.Group();
     printerRoot.rotation.x = -Math.PI / 2;
     scene.add(printerRoot);
 
-    // Textured PEI Build Plate (220x220 mm)
     const bedGeo = new THREE.PlaneGeometry(AD5X_SPECS.bedX, AD5X_SPECS.bedY);
     const bedMat = new THREE.MeshStandardMaterial({
       map: createAD5XBedTexture(),
@@ -261,7 +328,6 @@ export function Viewport3D({
     bedMesh.receiveShadow = true;
     printerRoot.add(bedMesh);
 
-    // Bed aluminum base thickness
     const plateBase = new THREE.Mesh(
       new THREE.BoxGeometry(AD5X_SPECS.bedX + 4, AD5X_SPECS.bedY + 4, 3),
       new THREE.MeshStandardMaterial({ color: 0x111318, roughness: 0.6, metalness: 0.6 })
@@ -269,7 +335,6 @@ export function Viewport3D({
     plateBase.position.set(0, 0, -1.75);
     printerRoot.add(plateBase);
 
-    // Subtle 220x220x220 build volume cage
     const volumeEdges = new THREE.EdgesGeometry(
       new THREE.BoxGeometry(AD5X_SPECS.bedX, AD5X_SPECS.bedY, AD5X_SPECS.bedZ)
     );
@@ -280,24 +345,34 @@ export function Viewport3D({
     volumeCage.position.set(0, 0, AD5X_SPECS.bedZ / 2);
     printerRoot.add(volumeCage);
 
-    // Prime Tower preview mesh (shown in Prepare when multi-color active)
+    // Prime Tower preview mesh
     const towerMesh = new THREE.Mesh(
       new THREE.BoxGeometry(32, 32, 20),
-      new THREE.MeshStandardMaterial({
-        color: 0x00b36b,
-        transparent: true,
-        opacity: 0.22,
-        roughness: 0.5,
-      })
+      new THREE.MeshStandardMaterial({ color: 0x00b36b, transparent: true, opacity: 0.22, roughness: 0.5 })
     );
-    const towerWire = new THREE.LineSegments(
-      new THREE.EdgesGeometry(new THREE.BoxGeometry(32, 32, 20)),
-      new THREE.LineBasicMaterial({ color: 0x00c978, transparent: true, opacity: 0.65 })
+    towerMesh.add(
+      new THREE.LineSegments(
+        new THREE.EdgesGeometry(new THREE.BoxGeometry(32, 32, 20)),
+        new THREE.LineBasicMaterial({ color: 0x00c978, transparent: true, opacity: 0.65 })
+      )
     );
-    towerMesh.add(towerWire);
     towerMesh.visible = false;
     printerRoot.add(towerMesh);
     towerMeshRef.current = towerMesh;
+
+    // Interactive Z-Cut Preview Plane
+    const cutPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(140, 140),
+      new THREE.MeshBasicMaterial({
+        color: 0x00c978,
+        transparent: true,
+        opacity: 0.26,
+        side: THREE.DoubleSide,
+      })
+    );
+    cutPlane.visible = false;
+    printerRoot.add(cutPlane);
+    cutPlaneRef.current = cutPlane;
 
     const modelsGroup = new THREE.Group();
     printerRoot.add(modelsGroup);
@@ -307,7 +382,7 @@ export function Viewport3D({
     printerRoot.add(toolpathGroup);
     toolpathGroupRef.current = toolpathGroup;
 
-    // Click raycasting for selecting 3D models
+    // Raycast click: select object, Lay-on-Face, or 3D Face-Angle Bucket Painting!
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let downX = 0;
@@ -317,6 +392,7 @@ export function Viewport3D({
       downX = e.clientX;
       downY = e.clientY;
     };
+
     const onPointerUp = (e: PointerEvent) => {
       if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) return;
       const rect = renderer.domElement.getBoundingClientRect();
@@ -324,9 +400,87 @@ export function Viewport3D({
       pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
       const hits = raycaster.intersectObjects(modelsGroup.children, false);
-      if (hits.length > 0 && hits[0].object.userData.modelId) {
-        onSelectModel(String(hits[0].object.userData.modelId));
+      if (hits.length === 0) return;
+
+      const hit = hits[0];
+      const mid = String(hit.object.userData.modelId || '');
+      if (!mid) return;
+
+      const cur = latestRef.current;
+      const model = cur.models.find((m) => m.id === mid);
+      if (!model) return;
+
+      // 1) Lay on Face: align clicked face normal to -Z (down onto PEI bed)
+      if (cur.activeTool === 'lay_on_face' && hit.face) {
+        const localNormal = hit.face.normal.clone().normalize();
+        const curEuler = new THREE.Euler(
+          THREE.MathUtils.degToRad(model.rotation[0]),
+          THREE.MathUtils.degToRad(model.rotation[1]),
+          THREE.MathUtils.degToRad(model.rotation[2]),
+          'XYZ'
+        );
+        const curQuat = new THREE.Quaternion().setFromEuler(curEuler);
+        const worldNormal = localNormal.clone().applyQuaternion(curQuat).normalize();
+        const downVec = new THREE.Vector3(0, 0, -1);
+        const deltaQuat = new THREE.Quaternion().setFromUnitVectors(worldNormal, downVec);
+        const finalQuat = deltaQuat.multiply(curQuat);
+        const finalEuler = new THREE.Euler().setFromQuaternion(finalQuat, 'XYZ');
+        cur.onUpdateModel(mid, {
+          rotation: [
+            Math.round(THREE.MathUtils.radToDeg(finalEuler.x)),
+            Math.round(THREE.MathUtils.radToDeg(finalEuler.y)),
+            Math.round(THREE.MathUtils.radToDeg(finalEuler.z)),
+          ],
+          position: [model.position[0], model.position[1], 0],
+        });
+        return;
       }
+
+      // 2) 3D Face/Angle Bucket Painting for 4-color IFS!
+      if (cur.activeTool === 'paint' && cur.paintMode === 'face_bucket' && hit.face && hit.faceIndex != null) {
+        const geo = model.geometry;
+        const posAttr = geo.attributes.position;
+        const triCount = Math.floor(posAttr.count / 3);
+        const clickedNormal = hit.face.normal.clone().normalize();
+        const nextMap: Record<number, 0 | 1 | 2 | 3> = { ...(model.faceSlotMap ?? {}) };
+        const a = new THREE.Vector3();
+        const b = new THREE.Vector3();
+        const c = new THREE.Vector3();
+        const ab = new THREE.Vector3();
+        const ac = new THREE.Vector3();
+        const n = new THREE.Vector3();
+        const clickedCenter = new THREE.Vector3();
+        const ci0 = hit.faceIndex * 3;
+        clickedCenter
+          .set(
+            (posAttr.getX(ci0) + posAttr.getX(ci0 + 1) + posAttr.getX(ci0 + 2)) / 3,
+            (posAttr.getY(ci0) + posAttr.getY(ci0 + 1) + posAttr.getY(ci0 + 2)) / 3,
+            (posAttr.getZ(ci0) + posAttr.getZ(ci0 + 1) + posAttr.getZ(ci0 + 2)) / 3
+          );
+
+        for (let t = 0; t < triCount; t++) {
+          const i0 = t * 3;
+          a.fromBufferAttribute(posAttr, i0);
+          b.fromBufferAttribute(posAttr, i0 + 1);
+          c.fromBufferAttribute(posAttr, i0 + 2);
+          ab.subVectors(b, a);
+          ac.subVectors(c, a);
+          n.crossVectors(ab, ac).normalize();
+
+          // Flood-fill all coplanar/aligned triangles on the same surface plane (angle < 22 deg)
+          if (n.dot(clickedNormal) > 0.92) {
+            const center = new THREE.Vector3().add(a).add(b).add(c).multiplyScalar(1 / 3);
+            const planeDist = Math.abs(center.sub(clickedCenter).dot(clickedNormal));
+            if (planeDist < 1.2) {
+              nextMap[t] = cur.paintSlot;
+            }
+          }
+        }
+        cur.onUpdateModel(mid, { faceSlotMap: nextMap });
+        return;
+      }
+
+      cur.onSelectModel(mid);
     };
 
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
@@ -355,19 +509,25 @@ export function Viewport3D({
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      transform.detach();
+      transform.dispose();
       controls.dispose();
       renderer.dispose();
       if (container.contains(renderer.domElement)) {
         container.removeChild(renderer.domElement);
       }
     };
-  }, [onSelectModel]);
+  }, []);
 
-  // Sync 3D models in Prepare mode
+  // Sync 3D models, TransformControls gizmo attachment, and Z-Cut Plane
   useEffect(() => {
     const group = modelsGroupRef.current;
     const tower = towerMeshRef.current;
+    const transform = transformRef.current;
+    const cutPlane = cutPlaneRef.current;
     if (!group) return;
+
+    transform?.detach();
 
     while (group.children.length > 0) {
       const child = group.children[0] as THREE.Mesh;
@@ -382,11 +542,15 @@ export function Viewport3D({
 
     const usedSlots = new Set<number>();
     let maxHeight = 14;
+    let selectedMesh: THREE.Mesh | null = null;
 
     for (const model of models) {
       if (!model.visible) continue;
       usedSlots.add(model.slotIndex);
       for (const b of model.colorBands) usedSlots.add(b.slotIndex);
+      if (model.faceSlotMap) {
+        Object.values(model.faceSlotMap).forEach((s) => usedSlots.add(s));
+      }
       maxHeight = Math.max(maxHeight, model.dimensions[2] * model.scale[2]);
 
       const coloredGeo = buildColoredMeshGeometry(model, slots);
@@ -411,6 +575,28 @@ export function Viewport3D({
       mesh.receiveShadow = true;
       mesh.userData.modelId = model.id;
       group.add(mesh);
+      if (isSel) selectedMesh = mesh;
+    }
+
+    // Attach 3D Gizmo when Move / Rotate / Scale tool is active in Prepare mode
+    if (
+      transform &&
+      showSolidModels &&
+      mode === 'prepare' &&
+      selectedMesh &&
+      (activeTool === 'move' || activeTool === 'rotate' || activeTool === 'scale')
+    ) {
+      transform.setMode(activeTool === 'move' ? 'translate' : activeTool);
+      transform.attach(selectedMesh);
+    }
+
+    // Show interactive Z-Cut Plane when Cut tool is active
+    if (cutPlane) {
+      const showCut = showSolidModels && mode === 'prepare' && activeTool === 'cut' && Boolean(selectedModel);
+      cutPlane.visible = showCut;
+      if (showCut && selectedModel) {
+        cutPlane.position.set(selectedModel.position[0], selectedModel.position[1], cutZ);
+      }
     }
 
     if (tower) {
@@ -427,9 +613,9 @@ export function Viewport3D({
         );
       }
     }
-  }, [models, selectedModelId, slots, mode, sliceResult, flush]);
+  }, [models, selectedModelId, selectedModel, slots, mode, sliceResult, flush, activeTool, cutZ]);
 
-  // Sync sliced toolpath lines in Preview mode
+  // Sync sliced toolpath lines in Preview mode (works for BOTH built-in & real OrcaSlicer C++ G-code!)
   useEffect(() => {
     const group = toolpathGroupRef.current;
     if (!group) return;
@@ -493,7 +679,7 @@ export function Viewport3D({
     group.add(new THREE.LineSegments(lineGeo, lineMat));
   }, [mode, sliceResult, previewLayer, moveRatio, previewColorMode, slots]);
 
-  // Layer playback timer in Preview mode
+  // Playback timer in Preview mode
   useEffect(() => {
     if (!isPlaying || mode !== 'preview' || !sliceResult) return;
     const timer = window.setInterval(() => {
@@ -519,16 +705,40 @@ export function Viewport3D({
       ? sliceResult.layers[Math.min(sliceResult.layers.length - 1, Math.max(0, previewLayer - 1))]
       : null;
 
+  const selectedHeight = selectedModel ? Math.max(1, selectedModel.dimensions[2] * selectedModel.scale[2]) : 20;
+
   return (
-    <div className="relative flex-1 h-full bg-[#181b20] overflow-hidden">
+    <div
+      className="relative flex-1 h-full bg-[#181b20] overflow-hidden"
+      onDragOver={(e) => {
+        e.preventDefault();
+        setIsDragOver(true);
+      }}
+      onDragLeave={() => setIsDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragOver(false);
+        if (e.dataTransfer.files?.length > 0) {
+          onDropFiles(e.dataTransfer.files);
+        }
+      }}
+    >
       <div ref={mountRef} className="w-full h-full" />
+
+      {isDragOver && (
+        <div className="pointer-events-none absolute inset-4 rounded-xl border-2 border-dashed border-[#00c978] bg-[#00b36b]/15 flex items-center justify-center z-30">
+          <div className="text-[16px] font-bold text-[#34d399]">
+            Solte seu arquivo .STL, .OBJ ou .3MF na mesa 220×220 mm da AD5X
+          </div>
+        </div>
+      )}
 
       {/* Top Floating Bambu/Orca Studio Toolbar */}
       <div className="absolute top-3 left-1/2 -translate-x-1/2 flex flex-wrap items-center justify-center gap-1 bg-[#1e2127]/95 backdrop-blur-md border border-[#313642] rounded-lg px-2 py-1 shadow-xl z-10 max-w-[calc(100%-24px)]">
         <button
           id="btn-import-model"
           onClick={onImportModel}
-          title="Importar STL, OBJ ou 3MF"
+          title="Importar STL, OBJ ou 3MF (ou arraste para a mesa)"
           className="flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap bg-[#272b34] hover:bg-[#323845] text-white transition-colors cursor-pointer"
         >
           <FolderOpen className="w-3.5 h-3.5 text-[#00c978] shrink-0" />
@@ -567,15 +777,17 @@ export function Viewport3D({
           )}
         </div>
 
-        <div className="w-px h-5 bg-[#313642] mx-1" />
+        <div className="w-px h-5 bg-[#313642] mx-0.5" />
 
         {mode === 'prepare' && (
           <>
             {[
-              { id: 'move' as const, label: 'Mover', icon: Move },
-              { id: 'rotate' as const, label: 'Girar', icon: RotateCw },
-              { id: 'scale' as const, label: 'Escala', icon: Maximize2 },
-              { id: 'paint' as const, label: 'Pintura IFS', icon: Paintbrush },
+              { id: 'move' as const, label: 'Mover', icon: Move, title: 'Mover (Gizmo 3D + valores)' },
+              { id: 'rotate' as const, label: 'Girar', icon: RotateCw, title: 'Rotacionar (Gizmo 3D + graus)' },
+              { id: 'scale' as const, label: 'Escala', icon: Maximize2, title: 'Escalar (Gizmo 3D + %)' },
+              { id: 'lay_on_face' as const, label: 'Deitar Face', icon: SquareDashedBottom, title: 'Clique numa face da peça para deitá-la na mesa' },
+              { id: 'cut' as const, label: 'Cortar Z', icon: Scissors, title: 'Dividir peça horizontalmente em Base + Topo' },
+              { id: 'paint' as const, label: 'Pintura IFS', icon: Paintbrush, title: 'Pintar faces 3D ou faixas de altura (4 cores IFS)' },
             ].map((tool) => {
               const Icon = tool.icon;
               const isAct = activeTool === tool.id;
@@ -583,27 +795,39 @@ export function Viewport3D({
                 <button
                   key={tool.id}
                   disabled={!selectedModel}
-                  onClick={() => setActiveTool(isAct ? 'none' : tool.id)}
-                  className={`flex items-center gap-1 px-2 py-1 rounded text-[12px] transition-colors cursor-pointer disabled:opacity-35 ${
+                  title={tool.title}
+                  onClick={() => {
+                    if (tool.id === 'cut' && selectedModel) {
+                      setCutZ(Number(((selectedModel.dimensions[2] * selectedModel.scale[2]) / 2).toFixed(1)));
+                    }
+                    setActiveTool(isAct ? 'none' : tool.id);
+                  }}
+                  className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] whitespace-nowrap transition-colors cursor-pointer disabled:opacity-35 ${
                     isAct
                       ? 'bg-[#00b36b] text-[#0c1410] font-semibold'
                       : 'text-[#cbd5e1] hover:bg-[#2a2f3a]'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span className="hidden xl:inline">{tool.label}</span>
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden 2xl:inline">{tool.label}</span>
                 </button>
               );
             })}
 
-            <div className="w-px h-5 bg-[#313642] mx-1" />
+            <div className="w-px h-5 bg-[#313642] mx-0.5" />
 
             <button
+              disabled={models.length === 0}
+              title="Auto-Organizar todos os objetos na mesa 220×220"
+              onClick={onAutoArrange}
+              className="p-1.5 rounded text-[#38bdf8] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+            </button>
+            <button
               disabled={!selectedModel}
-              title="Centralizar na mesa AD5X"
-              onClick={() =>
-                selectedModel && onUpdateModel(selectedModel.id, { position: [0, 0, 0] })
-              }
+              title="Centralizar objeto na mesa"
+              onClick={() => selectedModel && onUpdateModel(selectedModel.id, { position: [0, 0, 0] })}
               className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
             >
               <Crosshair className="w-3.5 h-3.5" />
@@ -664,12 +888,12 @@ export function Viewport3D({
         )}
       </div>
 
-      {/* Floating Transform / IFS Height-Range Paint Popover */}
+      {/* Floating Tool Contextual Popover */}
       {mode === 'prepare' && selectedModel && activeTool !== 'none' && (
-        <div className="absolute top-16 left-1/2 -translate-x-1/2 bg-[#1e2127]/95 backdrop-blur-md border border-[#353b48] rounded-lg px-3.5 py-2.5 shadow-2xl z-10 min-w-[330px]">
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 bg-[#1e2127]/95 backdrop-blur-md border border-[#353b48] rounded-lg px-3.5 py-2.5 shadow-2xl z-10 min-w-[340px]">
           {activeTool === 'move' && (
             <div className="flex items-center gap-3 text-[12px]">
-              <span className="text-[#9aa3b2] font-medium">Posição (mm)</span>
+              <span className="text-[#00c978] font-semibold text-[11px]">Gizmo 3D + mm</span>
               {(['X', 'Y', 'Z'] as const).map((axis, idx) => (
                 <label key={axis} className="flex items-center gap-1">
                   <span className="text-[11px] text-[#9aa3b2] font-mono-num">{axis}</span>
@@ -691,7 +915,7 @@ export function Viewport3D({
 
           {activeTool === 'rotate' && (
             <div className="flex items-center gap-3 text-[12px]">
-              <span className="text-[#9aa3b2] font-medium">Rotação (°)</span>
+              <span className="text-[#00c978] font-semibold text-[11px]">Rotação (°)</span>
               {(['X', 'Y', 'Z'] as const).map((axis, idx) => (
                 <label key={axis} className="flex items-center gap-1">
                   <span className="text-[11px] text-[#9aa3b2] font-mono-num">{axis}</span>
@@ -713,7 +937,7 @@ export function Viewport3D({
 
           {activeTool === 'scale' && (
             <div className="flex items-center gap-3 text-[12px]">
-              <span className="text-[#9aa3b2] font-medium">Escala Uniforme (%)</span>
+              <span className="text-[#00c978] font-semibold text-[11px]">Escala (%)</span>
               <input
                 type="number"
                 min={10}
@@ -734,14 +958,80 @@ export function Viewport3D({
             </div>
           )}
 
-          {activeTool === 'paint' && (
+          {activeTool === 'lay_on_face' && (
+            <div className="text-[11px] text-[#dbe1eb] flex items-center justify-between gap-3">
+              <span>
+                <b className="text-[#00c978]">Deitar na Face:</b> clique em qualquer face plana do modelo 3D para
+                apoiá-la automaticamente na mesa PEI.
+              </span>
+              <button
+                onClick={() => setActiveTool('none')}
+                className="px-2 py-0.5 rounded bg-[#2a2f3a] text-white text-[11px] cursor-pointer"
+              >
+                Concluir
+              </button>
+            </div>
+          )}
+
+          {activeTool === 'cut' && (
             <div className="space-y-2 text-[12px]">
               <div className="flex items-center justify-between">
-                <span className="font-semibold text-white">Pintura IFS por Faixa de Altura (Z)</span>
-                <span className="text-[11px] text-[#9aa3b2] font-mono-num">
-                  Altura máx: {(selectedModel.dimensions[2] * selectedModel.scale[2]).toFixed(1)} mm
-                </span>
+                <span className="font-semibold text-white">Corte Plano Horizontal (Z)</span>
+                <span className="font-mono-num text-[#34d399] text-[11px]">Z = {cutZ.toFixed(1)} mm</span>
               </div>
+              <input
+                type="range"
+                min={0.5}
+                max={Math.max(1, selectedHeight - 0.5)}
+                step={0.5}
+                value={cutZ}
+                onChange={(e) => setCutZ(Number(e.target.value))}
+                className="w-full cursor-pointer"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  onClick={() => setActiveTool('none')}
+                  className="px-2.5 py-1 rounded bg-[#2a2f3a] text-[#cbd5e1] text-[11px] cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  onClick={() => {
+                    onCutModelAtZ(selectedModel.id, cutZ);
+                    setActiveTool('none');
+                  }}
+                  className="px-3 py-1 rounded bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] font-semibold text-[11px] cursor-pointer"
+                >
+                  Executar Corte (Base + Topo)
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activeTool === 'paint' && (
+            <div className="space-y-2 text-[12px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-white text-[11px]">Pintura 4-Cores IFS</span>
+                <div className="flex gap-1 bg-[#14161a] p-0.5 rounded border border-[#2d323e] text-[10px]">
+                  <button
+                    onClick={() => setPaintMode('face_bucket')}
+                    className={`px-2 py-0.5 rounded cursor-pointer ${
+                      paintMode === 'face_bucket' ? 'bg-[#00b36b] text-[#0c1410] font-bold' : 'text-[#9aa3b2]'
+                    }`}
+                  >
+                    Balde 3D (Face)
+                  </button>
+                  <button
+                    onClick={() => setPaintMode('height_band')}
+                    className={`px-2 py-0.5 rounded cursor-pointer ${
+                      paintMode === 'height_band' ? 'bg-[#00b36b] text-[#0c1410] font-bold' : 'text-[#9aa3b2]'
+                    }`}
+                  >
+                    Faixa Altura (Z)
+                  </button>
+                </div>
+              </div>
+
               <div className="flex items-center gap-2">
                 {slots.map((s) => (
                   <button
@@ -758,55 +1048,70 @@ export function Viewport3D({
                   </button>
                 ))}
               </div>
-              <div className="flex items-center gap-2">
-                <label className="flex items-center gap-1 text-[11px] text-[#9aa3b2]">
-                  Z mín:
-                  <input
-                    type="number"
-                    step={0.5}
-                    min={0}
-                    value={paintMinZ}
-                    onChange={(e) => setPaintMinZ(Number(e.target.value) || 0)}
-                    className="w-14 bg-[#14161a] border border-[#353b48] rounded px-1.5 py-0.5 text-white font-mono-num"
-                  />
-                </label>
-                <label className="flex items-center gap-1 text-[11px] text-[#9aa3b2]">
-                  Z máx:
-                  <input
-                    type="number"
-                    step={0.5}
-                    min={0.2}
-                    value={paintMaxZ}
-                    onChange={(e) => setPaintMaxZ(Number(e.target.value) || 1)}
-                    className="w-14 bg-[#14161a] border border-[#353b48] rounded px-1.5 py-0.5 text-white font-mono-num"
-                  />
-                </label>
-                <button
-                  onClick={() => {
-                    const nextBands = [
-                      ...selectedModel.colorBands,
-                      {
-                        id: `band_${Date.now()}`,
-                        minZ: Math.min(paintMinZ, paintMaxZ),
-                        maxZ: Math.max(paintMinZ, paintMaxZ),
-                        slotIndex: paintSlot,
-                      },
-                    ];
-                    onUpdateModel(selectedModel.id, { colorBands: nextBands });
-                  }}
-                  className="px-2.5 py-1 rounded bg-[#00b36b] text-[#0c1410] font-semibold text-[11px] cursor-pointer"
-                >
-                  + Aplicar Faixa
-                </button>
-                {selectedModel.colorBands.length > 0 && (
+
+              {paintMode === 'face_bucket' ? (
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[#9aa3b2]">
+                  <span>Clique diretamente em qualquer superfície da peça 3D para pintar com Canal {paintSlot + 1}.</span>
+                  {selectedModel.faceSlotMap && (
+                    <button
+                      onClick={() => onUpdateModel(selectedModel.id, { faceSlotMap: undefined })}
+                      className="px-2 py-0.5 rounded bg-[#2a2f3a] text-[#f87171] text-[10px] shrink-0 cursor-pointer"
+                    >
+                      Limpar Faces
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <label className="flex items-center gap-1 text-[11px] text-[#9aa3b2]">
+                    Z mín:
+                    <input
+                      type="number"
+                      step={0.5}
+                      min={0}
+                      value={paintMinZ}
+                      onChange={(e) => setPaintMinZ(Number(e.target.value) || 0)}
+                      className="w-14 bg-[#14161a] border border-[#353b48] rounded px-1.5 py-0.5 text-white font-mono-num"
+                    />
+                  </label>
+                  <label className="flex items-center gap-1 text-[11px] text-[#9aa3b2]">
+                    Z máx:
+                    <input
+                      type="number"
+                      step={0.5}
+                      min={0.2}
+                      value={paintMaxZ}
+                      onChange={(e) => setPaintMaxZ(Number(e.target.value) || 1)}
+                      className="w-14 bg-[#14161a] border border-[#353b48] rounded px-1.5 py-0.5 text-white font-mono-num"
+                    />
+                  </label>
                   <button
-                    onClick={() => onUpdateModel(selectedModel.id, { colorBands: [] })}
-                    className="px-2 py-1 rounded bg-[#2a2f3a] text-[#f87171] text-[11px] cursor-pointer"
+                    onClick={() => {
+                      const nextBands = [
+                        ...selectedModel.colorBands,
+                        {
+                          id: `band_${Date.now()}`,
+                          minZ: Math.min(paintMinZ, paintMaxZ),
+                          maxZ: Math.max(paintMinZ, paintMaxZ),
+                          slotIndex: paintSlot,
+                        },
+                      ];
+                      onUpdateModel(selectedModel.id, { colorBands: nextBands });
+                    }}
+                    className="px-2.5 py-1 rounded bg-[#00b36b] text-[#0c1410] font-semibold text-[11px] cursor-pointer"
                   >
-                    Limpar
+                    + Faixa
                   </button>
-                )}
-              </div>
+                  {selectedModel.colorBands.length > 0 && (
+                    <button
+                      onClick={() => onUpdateModel(selectedModel.id, { colorBands: [] })}
+                      className="px-2 py-1 rounded bg-[#2a2f3a] text-[#f87171] text-[11px] cursor-pointer"
+                    >
+                      Limpar
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -845,7 +1150,7 @@ export function Viewport3D({
         )}
       </div>
 
-      {/* Preview Mode Layer & Move Scrubber (Right Vertical + Bottom Center) */}
+      {/* Preview Mode Layer & Move Scrubber */}
       {mode === 'preview' && sliceResult && (
         <>
           <div className="absolute right-3 top-16 bottom-16 w-14 bg-[#1e2127]/92 backdrop-blur border border-[#313642] rounded-lg flex flex-col items-center py-2.5 z-10">
@@ -880,7 +1185,12 @@ export function Viewport3D({
             </button>
             <div className="flex-1 flex flex-col gap-0.5">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="text-[#9aa3b2]">Progresso da Camada {previewLayer}</span>
+                <span className="text-[#9aa3b2]">
+                  Camada {previewLayer} •{' '}
+                  <b className="text-[#34d399]">
+                    {sliceResult.engineUsed === 'orca_cli' ? 'Orca C++ Embutido' : 'Motor Nativo'}
+                  </b>
+                </span>
                 {currentLayerInfo?.calibrationNote && (
                   <span className="px-1.5 py-0.5 rounded bg-[#f59e0b]/20 text-[#fbbf24] font-mono-num text-[10px]">
                     {currentLayerInfo.calibrationNote}

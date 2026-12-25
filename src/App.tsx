@@ -10,6 +10,7 @@ import { TitleBar } from './components/TitleBar';
 import { Viewport3D } from './components/Viewport3D';
 import {
   buildOrcaProfileBundle,
+  buildRealOrcaCliProfileFiles,
   computeAutoFlushMatrix,
   createDefaultFlushSettings,
   DEFAULT_IFS_SLOTS,
@@ -21,8 +22,10 @@ import {
   runBuiltinAD5XAgent,
 } from './engine/ad5xAgent';
 import { buildAD5XGcode3mf, triggerDesktopOrBrowserDownload } from './engine/export3mf';
+import { parseOrcaGcodeToSliceResult } from './engine/gcodeParser';
 import { createCalibrationModel, createSampleModel, loadModelFromBuffer } from './engine/meshLoader';
 import { slicePlate } from './engine/slicerEngine';
+import { autoArrangeModels, cutModelAtHeight, exportModelsToBinarySTL } from './engine/stlExporter';
 import type {
   AD5XTelemetry,
   AgentAction,
@@ -102,8 +105,22 @@ export default function App() {
     checkCode: '',
     simulationMode: true,
     orcaCliPath: '',
-    preferOrcaCli: false,
+    preferOrcaCli: true,
   });
+  const [orcaEngine, setOrcaEngine] = useState<{
+    detected: boolean;
+    bundled: boolean;
+    executablePath: string;
+    version: string;
+    label: string;
+  }>({
+    detected: false,
+    bundled: false,
+    executablePath: '',
+    version: '',
+    label: 'Motor Nativo BambOrca (verificando Orca C++...)',
+  });
+  const [useOrcaEngine, setUseOrcaEngine] = useState<boolean>(true);
   const [telemetry, setTelemetry] = useState<AD5XTelemetry>(INITIAL_TELEMETRY);
   const [statusLog, setStatusLog] = useState<string>(
     'Modo Simulação AD5X ativo. Desmarque "Modo Simulação" em Dispositivo para conectar à sua AD5X real na LAN.'
@@ -200,6 +217,36 @@ export default function App() {
     }
   }, [storeHydrated, connection, agentProvider, firmwareMode, slots]);
 
+  // Auto-detect embedded autonomous OrcaSlicer C++ engine on startup (or custom path)
+  const refreshOrcaEngine = useCallback(async (customPath?: string) => {
+    if (!window.electronAPI?.detectOrcaCli) {
+      setOrcaEngine({
+        detected: false,
+        bundled: false,
+        executablePath: '',
+        version: '',
+        label: 'Motor Nativo BambOrca (Web/Preview)',
+      });
+      return;
+    }
+    const res = await window.electronAPI.detectOrcaCli(customPath || undefined);
+    setOrcaEngine({
+      detected: res.detected,
+      bundled: Boolean(res.bundled),
+      executablePath: res.executablePath,
+      version: res.version,
+      label: res.engineLabel,
+    });
+    if (res.detected && res.executablePath && !customPath) {
+      setConnection((c) => (c.orcaCliPath ? c : { ...c, orcaCliPath: res.executablePath }));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!storeHydrated) return;
+    void refreshOrcaEngine(connection.orcaCliPath || undefined);
+  }, [storeHydrated, connection.orcaCliPath, refreshOrcaEngine]);
+
   // Select first model on initial mount
   useEffect(() => {
     if (!selectedModelId && models.length > 0) {
@@ -281,7 +328,7 @@ export default function App() {
       );
       return next;
     });
-  }, [slots, showToast]);
+  }, [slots, showToast, connection.simulationMode]);
 
   const handleUpdateSlot = useCallback((toolIndex: 0 | 1 | 2 | 3, patch: Partial<IfsSlot>) => {
     setSlots((prev) => prev.map((s) => (s.toolIndex === toolIndex ? { ...s, ...patch } : s)));
@@ -314,6 +361,59 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const handleAutoArrange = useCallback(() => {
+    setModels((prev) => autoArrangeModels(prev));
+    showToast('Peças auto-organizadas na mesa 220×220 mm da AD5X.');
+  }, [showToast]);
+
+  const handleCutModelAtZ = useCallback(
+    (id: string, cutZ: number) => {
+      let didCut = false;
+      setModels((prev) => {
+        const target = prev.find((m) => m.id === id);
+        if (!target) return prev;
+        const split = cutModelAtHeight(target, cutZ);
+        if (!split) return prev;
+        didCut = true;
+        setSelectedModelId(split.top.id);
+        return prev.flatMap((m) => (m.id === id ? [split.bottom, split.top] : [m]));
+      });
+      if (didCut) {
+        showToast(`Peça cortada em Z = ${cutZ.toFixed(1)} mm (Base + Topo gerados na mesa).`);
+      } else {
+        showToast('Escolha uma altura Z dentro do volume da peça para cortar.', 'err');
+      }
+    },
+    [showToast]
+  );
+
+  const handleDropFiles = useCallback(
+    async (files: FileList) => {
+      const imported: SceneModel[] = [];
+      for (const file of Array.from(files)) {
+        if (!/\.(stl|obj|3mf)$/i.test(file.name)) continue;
+        try {
+          const buf = await file.arrayBuffer();
+          const model = await loadModelFromBuffer(file.name, buf, 0);
+          imported.push(model);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : `Erro ao ler ${file.name}.`, 'err');
+        }
+      }
+      if (imported.length > 0) {
+        setModels((prev) => autoArrangeModels([...prev, ...imported]));
+        setSelectedModelId(imported[imported.length - 1].id);
+        setActiveTab('prepare');
+        showToast(
+          imported.length === 1
+            ? `Modelo "${imported[0].name}" importado via Arrastar & Soltar.`
+            : `${imported.length} modelos importados e organizados na mesa AD5X.`
+        );
+      }
+    },
+    [showToast]
+  );
 
   const handleImportModel = useCallback(async () => {
     if (window.electronAPI?.openModelDialog) {
@@ -362,13 +462,100 @@ export default function App() {
     [showToast]
   );
 
+  const handleInstallOrcaProfiles = useCallback(async () => {
+    if (!window.electronAPI?.installOrcaProfiles) {
+      showToast('Instalação automática de perfis exige o app desktop Windows (.exe).', 'err');
+      return;
+    }
+    const built = buildRealOrcaCliProfileFiles({
+      nozzleSize,
+      plateType,
+      firmwareMode,
+      process,
+      slots,
+      flush,
+    });
+    const res = await window.electronAPI.installOrcaProfiles({
+      machines: [{ fileName: built.machineFileName, content: built.machineJson }],
+      processes: [{ fileName: built.processFileName, content: built.processJson }],
+      filaments: built.filamentJsons.map((content, i) => ({
+        fileName: `BambOrca_AD5X_C${i + 1}_${slots[i]?.material ?? 'PLA'}.json`,
+        content,
+      })),
+    });
+    if (res.ok) {
+      showToast(`${res.installedCount} perfis AD5X instalados em ${res.targetDir}!`);
+    } else {
+      showToast(res.error ?? 'Erro ao instalar perfis no OrcaSlicer.', 'err');
+    }
+  }, [nozzleSize, plateType, firmwareMode, process, slots, flush, showToast]);
+
   const runSlice = useCallback(
-    (overrideModels?: SceneModel[]) => {
+    async (overrideModels?: SceneModel[]) => {
       const targetModels = overrideModels ?? models;
+      const visibleModels = targetModels.filter((m) => m.visible);
+      if (visibleModels.length === 0) {
+        showToast('Adicione pelo menos um modelo visível na mesa antes de fatiar.', 'err');
+        return;
+      }
+
       setIsSlicing(true);
-      window.setTimeout(() => {
-        try {
-          const result = slicePlate({
+      await new Promise((r) => window.setTimeout(r, 25));
+
+      try {
+        const isCalibrationPlate = visibleModels.some((m) => Boolean(m.calibrationMeta));
+        const shouldUseOrcaCpp =
+          !isCalibrationPlate &&
+          useOrcaEngine &&
+          orcaEngine.detected &&
+          Boolean(orcaEngine.executablePath) &&
+          Boolean(window.electronAPI?.sliceWithOrcaCli);
+
+        let result: SliceResult | null = null;
+        let usedOrcaCpp = false;
+
+        if (shouldUseOrcaCpp && window.electronAPI?.sliceWithOrcaCli) {
+          const stlBytes = exportModelsToBinarySTL(visibleModels);
+          const profileFiles = buildRealOrcaCliProfileFiles({
+            nozzleSize,
+            plateType,
+            firmwareMode,
+            process,
+            slots,
+            flush,
+          });
+          const orcaRes = await window.electronAPI.sliceWithOrcaCli({
+            executablePath: orcaEngine.executablePath,
+            modelBytes: stlBytes,
+            modelFileName: 'bamborca_plate.stl',
+            machineJson: profileFiles.machineJson,
+            processJson: profileFiles.processJson,
+            filamentJsons: profileFiles.filamentJsons,
+            filamentColors: profileFiles.filamentColors,
+            bedTypeName: profileFiles.bedTypeName,
+          });
+
+          if (orcaRes.ok && orcaRes.gcode) {
+            result = parseOrcaGcodeToSliceResult({
+              gcode: orcaRes.gcode,
+              orca3mfBytes: orcaRes.threeMfBytes,
+              slots,
+              process,
+              flush,
+              nozzleSize,
+              firmwareMode,
+            });
+            usedOrcaCpp = true;
+          } else {
+            showToast(
+              `Motor Orca C++ retornou aviso (${(orcaRes.error ?? 'fallback').slice(0, 90)}). Usando motor nativo...`,
+              'err'
+            );
+          }
+        }
+
+        if (!result) {
+          result = slicePlate({
             models: targetModels,
             slots,
             process,
@@ -377,44 +564,60 @@ export default function App() {
             plateType,
             firmwareMode,
           });
-          setSliceResult(result);
-          setPreviewLayer(result.totalLayers);
-          setActiveTab('preview');
-          showToast(
-            `Fatiado em ${result.totalLayers} camadas • ${result.totalWeightGrams}g • Economia Anti-Poop: -${result.savedPurgeGrams}g`
-          );
-
-          if (agentProvider.autoAnalyzeOnSlice) {
-            const audit = runBuiltinAD5XAgent('Analisar meu fatiamento atual', {
-              firmwareMode,
-              nozzleSize,
-              models: targetModels,
-              slots,
-              process,
-              flush,
-              sliceResult: result,
-              telemetry,
-            });
-            setAgentMessages((prev) => [
-              ...prev,
-              {
-                id: `audit_${Date.now()}`,
-                role: 'assistant',
-                timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
-                source: 'builtin_expert',
-                content: audit.reply,
-                actions: audit.actions,
-              },
-            ]);
-          }
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : 'Falha ao fatiar mesa.', 'err');
-        } finally {
-          setIsSlicing(false);
         }
-      }, 30);
+
+        setSliceResult(result);
+        setPreviewLayer(result.totalLayers);
+        setActiveTab('preview');
+        showToast(
+          usedOrcaCpp
+            ? `Fatiado com Motor Orca C++ (${result.totalLayers} camadas • ${result.totalWeightGrams}g • Arachne/Árvore real)`
+            : `Fatiado em ${result.totalLayers} camadas • ${result.totalWeightGrams}g • Economia Anti-Poop: -${result.savedPurgeGrams}g`
+        );
+
+        if (agentProvider.autoAnalyzeOnSlice) {
+          const audit = runBuiltinAD5XAgent('Analisar meu fatiamento atual', {
+            firmwareMode,
+            nozzleSize,
+            models: targetModels,
+            slots,
+            process,
+            flush,
+            sliceResult: result,
+            telemetry,
+          });
+          setAgentMessages((prev) => [
+            ...prev,
+            {
+              id: `audit_${Date.now()}`,
+              role: 'assistant',
+              timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+              source: 'builtin_expert',
+              content: audit.reply,
+              actions: audit.actions,
+            },
+          ]);
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Falha ao fatiar mesa.', 'err');
+      } finally {
+        setIsSlicing(false);
+      }
     },
-    [models, slots, process, flush, nozzleSize, plateType, firmwareMode, agentProvider.autoAnalyzeOnSlice, telemetry, showToast]
+    [
+      models,
+      slots,
+      process,
+      flush,
+      nozzleSize,
+      plateType,
+      firmwareMode,
+      useOrcaEngine,
+      orcaEngine,
+      agentProvider.autoAnalyzeOnSlice,
+      telemetry,
+      showToast,
+    ]
   );
 
   const handleGenerateCalibration = useCallback(
@@ -432,7 +635,7 @@ export default function App() {
       const nextModels = [calibModel];
       setModels(nextModels);
       setSelectedModelId(calibModel.id);
-      runSlice(nextModels);
+      void runSlice(nextModels);
     },
     [runSlice]
   );
@@ -442,22 +645,28 @@ export default function App() {
     setExportBusy(true);
     try {
       const jobName = (models[0]?.name || 'ad5x_plate').replace(/[^a-zA-Z0-9_-]/g, '_');
-      const bytes = await buildAD5XGcode3mf({
-        result: sliceResult,
-        slots,
-        process,
-        flush,
-        nozzleSize,
-        firmwareMode,
-        jobName,
-      });
+      const bytes =
+        sliceResult.orca3mfBytes ??
+        (await buildAD5XGcode3mf({
+          result: sliceResult,
+          slots,
+          process,
+          flush,
+          nozzleSize,
+          firmwareMode,
+          jobName,
+        }));
       const res = await triggerDesktopOrBrowserDownload({
         fileName: `${jobName}_AD5X.gcode.3mf`,
         data: bytes,
         filters: [{ name: 'Flashforge AD5X 3MF (.gcode.3mf)', extensions: ['3mf'] }],
       });
       if (res.saved) {
-        showToast(`Arquivo .gcode.3mf salvo (${res.filePath ?? 'Downloads'}). Pronto para remapeamento IFS na AD5X!`);
+        showToast(
+          sliceResult.orca3mfBytes
+            ? `Arquivo .gcode.3mf oficial do Motor Orca C++ salvo (${res.filePath ?? 'Downloads'})!`
+            : `Arquivo .gcode.3mf salvo (${res.filePath ?? 'Downloads'}). Pronto para remapeamento IFS na AD5X!`
+        );
       }
     } finally {
       setExportBusy(false);
@@ -692,15 +901,17 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
       }
 
       const jobName = `${(models[0]?.name || 'ad5x_job').replace(/[^a-zA-Z0-9_-]/g, '_')}.gcode.3mf`;
-      const bytes = await buildAD5XGcode3mf({
-        result: sliceResult,
-        slots,
-        process,
-        flush,
-        nozzleSize,
-        firmwareMode,
-        jobName,
-      });
+      const bytes =
+        sliceResult.orca3mfBytes ??
+        (await buildAD5XGcode3mf({
+          result: sliceResult,
+          slots,
+          process,
+          flush,
+          nozzleSize,
+          firmwareMode,
+          jobName,
+        }));
 
       const primarySlot = slots[sliceResult.usedSlots[0] ?? 0] ?? slots[0];
 
@@ -916,7 +1127,7 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         firmwareMode={firmwareMode}
         onToggleFirmwareMode={handleToggleFirmwareMode}
         isSlicing={isSlicing}
-        onSlicePlate={() => runSlice()}
+        onSlicePlate={() => void runSlice()}
         hasSliceResult={Boolean(sliceResult)}
         agentOpen={agentOpen}
         onToggleAgent={() => setAgentOpen((o) => !o)}
@@ -934,6 +1145,10 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
               plateType={plateType}
               onPlateTypeChange={setPlateType}
               firmwareMode={firmwareMode}
+              orcaEngineLabel={orcaEngine.label}
+              orcaEngineReady={orcaEngine.detected}
+              useOrcaEngine={useOrcaEngine}
+              onToggleUseOrcaEngine={setUseOrcaEngine}
               slots={slots}
               onUpdateSlot={handleUpdateSlot}
               onOpenFlushModal={() => setFlushModalOpen(true)}
@@ -958,7 +1173,10 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
               onUpdateModel={handleUpdateModel}
               onDuplicateModel={handleDuplicateModel}
               onDeleteModel={handleDeleteModel}
+              onAutoArrange={handleAutoArrange}
+              onCutModelAtZ={handleCutModelAtZ}
               onImportModel={handleImportModel}
+              onDropFiles={handleDropFiles}
               onAddSampleModel={handleAddSampleModel}
               slots={slots}
               flush={flush}
@@ -990,7 +1208,10 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
               onUpdateModel={handleUpdateModel}
               onDuplicateModel={handleDuplicateModel}
               onDeleteModel={handleDeleteModel}
+              onAutoArrange={handleAutoArrange}
+              onCutModelAtZ={handleCutModelAtZ}
               onImportModel={handleImportModel}
+              onDropFiles={handleDropFiles}
               onAddSampleModel={handleAddSampleModel}
               slots={slots}
               flush={flush}
@@ -1045,6 +1266,11 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
             statusLog={statusLog}
             livePolling={livePolling}
             onToggleLivePolling={setLivePolling}
+            orcaEngine={orcaEngine}
+            useOrcaEngine={useOrcaEngine}
+            onToggleUseOrcaEngine={setUseOrcaEngine}
+            onRefreshOrcaEngine={refreshOrcaEngine}
+            onInstallOrcaProfiles={handleInstallOrcaProfiles}
           />
         )}
 
