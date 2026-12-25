@@ -328,6 +328,9 @@ export interface ElectronBridgeAPI {
     }>;
   }) => Promise<{ ok: boolean; message: string }>;
   pingTcp8899: (ip: string) => Promise<{ ok: boolean; output?: string; error?: string }>;
+  getTcp8899Telemetry: (ip: string) => Promise<{ ok: boolean; data?: AD5XTelemetry; error?: string }>;
+  scanPrinterPorts: (ip: string) => Promise<Array<{ port: number; label: string; open: boolean }>>;
+  openExternalUrl: (url: string) => Promise<boolean>;
   getMoonrakerDetail: (ip: string, port?: number) => Promise<{
     ok: boolean;
     data?: AD5XTelemetry;
@@ -359,8 +362,10 @@ export interface ElectronBridgeAPI {
       model: string;
       apiKey?: string;
     },
-    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+    messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string; images?: string[] }>
   ) => Promise<{ ok: boolean; reply?: string; error?: string }>;
+  startRtspCamera: (rtspUrl: string) => Promise<{ ok: boolean; mjpegUrl?: string; error?: string }>;
+  stopRtspCamera: () => Promise<boolean>;
 }
 
 declare global {

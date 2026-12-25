@@ -11,6 +11,7 @@ export interface AgentProviderConfig {
 export interface AgentChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  images?: string[];
 }
 
 function requestJson(
@@ -120,16 +121,30 @@ export async function chatWithLocalLlm(
       if (config.apiKey) {
         headers.Authorization = `Bearer ${config.apiKey}`;
       }
+      const formattedMessages = messages.map((m) =>
+        m.images && m.images.length > 0
+          ? {
+              role: m.role,
+              content: [
+                { type: 'text', text: m.content },
+                ...m.images.map((b64) => ({
+                  type: 'image_url',
+                  image_url: { url: `data:image/jpeg;base64,${b64}` },
+                })),
+              ],
+            }
+          : { role: m.role, content: m.content }
+      );
       const res = await requestJson(
         endpoint,
         'POST',
         {
           model: config.model || 'local-model',
-          messages,
+          messages: formattedMessages,
           temperature: 0.35,
         },
         headers,
-        45000
+        60000
       );
       if (res.status >= 200 && res.status < 300) {
         const data = res.data as {

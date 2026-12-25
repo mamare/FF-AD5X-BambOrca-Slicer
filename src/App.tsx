@@ -109,6 +109,8 @@ export default function App() {
     'Modo Simulação AD5X ativo. Desmarque "Modo Simulação" em Dispositivo para conectar à sua AD5X real na LAN.'
   );
   const [jobHistory, setJobHistory] = useState<PrintJobRecord[]>([]);
+  const [livePolling, setLivePolling] = useState<boolean>(true);
+  const [storeHydrated, setStoreHydrated] = useState<boolean>(false);
 
   // Open-Source AD5X Agent State
   const [agentOpen, setAgentOpen] = useState(true);
@@ -128,7 +130,7 @@ export default function App() {
       timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
       source: 'builtin_expert',
       content:
-        'Olá! Sou seu **Agente Copiloto AD5X Open-Source**.\n\nCarreguei um modelo de demonstração **4 Cores IFS** na mesa 220×220 mm da Flashforge AD5X. Clique em **Fatiar Mesa** para ver a simulação por camadas, a economia Anti-Desperdício e os caminhos 3D — ou importe seu próprio `.stl` / `.obj` / `.3mf`!',
+        'Olá! Sou seu **Agente Copiloto AD5X Open-Source**.\n\nCarreguei um modelo de demonstração **4 Cores IFS** na mesa 220×220 mm da Flashforge AD5X. Clique em **Fatiar Mesa** para ver a simulação por camadas, a economia Anti-Desperdício e os caminhos 3D — ou conecte sua **Webcam / Microscópio USB / Câmera 360°** na aba Dispositivo para inspeção visual por IA!',
       actions: [
         {
           id: 'welcome_antipoop',
@@ -138,8 +140,8 @@ export default function App() {
         },
         {
           id: 'welcome_zmod',
-          label: 'Simular Ganho Z-Mod + QuickSwap-5X',
-          description: 'Alterna para modo Klipper + Retract-Before-Cut 16mm',
+          label: 'Ativar Modo Z-Mod + QuickSwap-5X',
+          description: 'Alterna para modo Klipper + Retract-Before-Cut 20mm + Nopoop',
           kind: 'switch_zmod_quickswap',
         },
       ],
@@ -151,6 +153,52 @@ export default function App() {
     setToast({ type, text });
     window.setTimeout(() => setToast(null), 4200);
   }, []);
+
+  // Load persisted desktop settings on startup
+  useEffect(() => {
+    let active = true;
+    const hydrate = async () => {
+      try {
+        const saved = window.electronAPI?.loadLocalStore
+          ? await window.electronAPI.loadLocalStore<{
+              connection?: PrinterConnectionSettings;
+              agentProvider?: AgentProviderSettings;
+              firmwareMode?: FirmwareMode;
+              slots?: IfsSlot[];
+            }>('ad5x_settings_v1')
+          : JSON.parse(localStorage.getItem('ad5x_settings_v1') || 'null');
+        if (active && saved) {
+          if (saved.connection) setConnection((c) => ({ ...c, ...saved.connection }));
+          if (saved.agentProvider) setAgentProvider((p) => ({ ...p, ...saved.agentProvider }));
+          if (saved.firmwareMode) setFirmwareMode(saved.firmwareMode);
+          if (Array.isArray(saved.slots) && saved.slots.length === 4) setSlots(saved.slots);
+        }
+      } catch {
+        // ignore corrupt store
+      } finally {
+        if (active) setStoreHydrated(true);
+      }
+    };
+    void hydrate();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Save settings automatically whenever user edits connection, Ollama model, firmware, or IFS slots
+  useEffect(() => {
+    if (!storeHydrated) return;
+    const payload = { connection, agentProvider, firmwareMode, slots };
+    if (window.electronAPI?.saveLocalStore) {
+      void window.electronAPI.saveLocalStore('ad5x_settings_v1', payload);
+    } else {
+      try {
+        localStorage.setItem('ad5x_settings_v1', JSON.stringify(payload));
+      } catch {
+        // ignore quota errors
+      }
+    }
+  }, [storeHydrated, connection, agentProvider, firmwareMode, slots]);
 
   // Select first model on initial mount
   useEffect(() => {
@@ -485,12 +533,108 @@ export default function App() {
       });
       if (res.ok && res.data) {
         setTelemetry(res.data);
-        setStatusLog(`Conectado à Flashforge AD5X Stock em ${connection.ip}:8898.`);
+        setStatusLog(
+          `Conectado à AD5X Stock (${connection.ip}:8898) • Atualizado às ${new Date().toLocaleTimeString('pt-BR')}`
+        );
       } else {
-        setStatusLog(`Erro AD5X Stock: ${res.error ?? 'Verifique IP, Serial e Check Code'}`);
+        // Fallback to TCP 8899 when port 8898 is closed
+        const tcpRes = await window.electronAPI.getTcp8899Telemetry(connection.ip);
+        if (tcpRes.ok && tcpRes.data) {
+          setTelemetry(tcpRes.data);
+          setStatusLog(`Conectado via fallback TCP 8899 (${connection.ip}). Ative Modo LAN p/ porta 8898 ou instale Z-Mod (:7125).`);
+        } else {
+          setStatusLog(`Erro AD5X Stock: ${res.error ?? 'Verifique IP, Serial e Check Code'}`);
+        }
       }
     }
   }, [connection, firmwareMode, slots]);
+
+  // Reliable 3-second real-time LAN telemetry polling (never gets stuck showing "idle" while printing!)
+  useEffect(() => {
+    if (!livePolling || connection.simulationMode || !window.electronAPI || !connection.ip) return;
+    const timer = window.setInterval(() => {
+      void handleRefreshTelemetry();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [livePolling, connection.simulationMode, connection.ip, handleRefreshTelemetry]);
+
+  const handleSendMoonrakerMacro = useCallback(
+    async (script: string) => {
+      if (connection.simulationMode) {
+        setStatusLog(`[Simulação Z-Mod] Macro executada: ${script}`);
+        showToast(`Macro simulada: ${script}`);
+        return;
+      }
+      if (!window.electronAPI) return;
+      const res = await window.electronAPI.sendMoonrakerGcode(connection.ip, script, connection.port || 7125);
+      setStatusLog(res.message);
+      showToast(res.message, res.ok ? 'ok' : 'err');
+    },
+    [connection, showToast]
+  );
+
+  const handleAnalyzeCameraSnapshot = useCallback(
+    async (base64Jpeg: string, modeLabel: string): Promise<string> => {
+      const prompt = `Analise esta imagem ao vivo capturada via ${modeLabel} da minha impressora 3D Flashforge AD5X (Status: ${telemetry.status}, Camada ${telemetry.currentLayer}/${telemetry.totalLayers}, Bico ${telemetry.nozzleTemp.toFixed(1)}°C, Mesa ${telemetry.bedTemp.toFixed(1)}°C).
+Verifique de forma objetiva em Português:
+1) Há sinais de espaguete, falha de extrusão ou deslocamento de camada?
+2) Há descolamento na mesa (warping) ou bolha/acúmulo no bico?
+3) Se visível, como está a qualidade da 1ª camada ou transição de cor IFS?
+Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + explicação prática.`;
+
+      if (agentProvider.provider !== 'builtin' && window.electronAPI?.chatLocalLlm) {
+        const res = await window.electronAPI.chatLocalLlm(agentProvider, [
+          {
+            role: 'system',
+            content:
+              'Você é um inspetor de visão computacional especialista em impressão 3D FDM para Flashforge AD5X. Seja direto, técnico e confiável.',
+          },
+          { role: 'user', content: prompt, images: [base64Jpeg] },
+        ]);
+        if (res.ok && res.reply) {
+          const replyText = res.reply;
+          setAgentMessages((prev) => [
+            ...prev,
+            {
+              id: `vis_${Date.now()}`,
+              role: 'assistant',
+              timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+              source: agentProvider.provider === 'ollama' ? 'ollama' : 'openai_compatible',
+              content: `**Inspeção Visual (${modeLabel}):**\n${replyText}`,
+              actions:
+                replyText.toUpperCase().includes('PAUSAR') || replyText.toUpperCase().includes('ESPAGUETE')
+                  ? [
+                      {
+                        id: `pause_vis_${Date.now()}`,
+                        label: 'Pausar AD5X Imediatamente',
+                        description: 'Possível falha visual detectada pela IA',
+                        kind: 'pause_printer',
+                      },
+                    ]
+                  : undefined,
+            },
+          ]);
+          return replyText;
+        }
+        return `Não foi possível rodar visão no modelo "${agentProvider.model}" (${res.error ?? 'verifique se o modelo escolhido no Ollama suporta imagem, ex: Gemma4 / Qwen3.5 / LLaVA'}).`;
+      }
+
+      const hint =
+        'Selecione **Ollama Local** na aba "Motor IA" do Agente AD5X à direita e escolha um modelo com visão (como seu `Gemma4-12B-QAT` ou `Qwen3.5-9B`) para analisar os frames da câmera automaticamente!';
+      setAgentMessages((prev) => [
+        ...prev,
+        {
+          id: `vis_hint_${Date.now()}`,
+          role: 'assistant',
+          timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
+          source: 'builtin_expert',
+          content: hint,
+        },
+      ]);
+      return 'Snapshot capturado! Ative Ollama Local na aba Motor IA do Agente (ex: Gemma4-12B-QAT) para diagnóstico visual automático.';
+    },
+    [agentProvider, telemetry]
+  );
 
   const handleSendControl = useCallback(
     async (cmd: 'pause' | 'resume' | 'cancel' | 'led_on' | 'led_off') => {
@@ -887,7 +1031,9 @@ export default function App() {
             telemetry={telemetry}
             onRefreshTelemetry={handleRefreshTelemetry}
             onSendControl={handleSendControl}
+            onSendMoonrakerMacro={handleSendMoonrakerMacro}
             onSendSlicedPrint={handleSendSlicedPrint}
+            onAnalyzeCameraSnapshot={handleAnalyzeCameraSnapshot}
             firmwareMode={firmwareMode}
             onFirmwareModeChange={(m) => {
               if (m !== firmwareMode) handleToggleFirmwareMode();
@@ -897,6 +1043,8 @@ export default function App() {
             sliceResult={sliceResult}
             jobHistory={jobHistory}
             statusLog={statusLog}
+            livePolling={livePolling}
+            onToggleLivePolling={setLivePolling}
           />
         )}
 

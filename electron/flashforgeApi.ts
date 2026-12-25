@@ -160,20 +160,27 @@ export async function getAD5XDetail(config: AD5XConnectionConfig): Promise<AD5XT
   }
 
   const d = (res.detail ?? res) as Record<string, unknown>;
+  const rawNozzle = d.rightTemp ?? d.nozzleTemp ?? d.extruderTemp ?? d.leftTemp ?? 0;
+  const rawNozzleTarget =
+    d.rightTargetTemp ?? d.nozzleTargetTemp ?? d.extruderTargetTemp ?? d.leftTargetTemp ?? 0;
+  const rawFan = Number(d.coolingFanSpeed ?? d.coolingFanLeftSpeed ?? d.fanSpeed ?? 0);
+  const fanSpeedPercent = rawFan > 100 ? Math.round((rawFan / 255) * 100) : Math.round(rawFan);
+  const rawProg = Number(d.printProgress ?? 0);
+
   return {
     online: true,
     printerName: String(d.name ?? 'Flashforge AD5X'),
     firmwareVersion: String(d.firmwareVersion ?? 'Stock Firmware'),
     status: mapPrinterStatus(d.status),
-    nozzleTemp: Number(d.nozzleTemp ?? 0),
-    nozzleTarget: Number(d.nozzleTargetTemp ?? 0),
+    nozzleTemp: Number(rawNozzle),
+    nozzleTarget: Number(rawNozzleTarget),
     bedTemp: Number(d.platTemp ?? 0),
     bedTarget: Number(d.platTargetTemp ?? 0),
-    progress: Math.round(Number(d.printProgress ?? 0) * (Number(d.printProgress ?? 0) <= 1 ? 100 : 1)),
+    progress: Math.round(rawProg * (rawProg <= 1 && rawProg > 0 ? 100 : 1)),
     currentLayer: Number(d.printLayer ?? 0),
     totalLayers: Number(d.targetPrintLayer ?? 0),
     currentFile: String(d.printFileName ?? ''),
-    fanSpeedPercent: Number(d.coolingFanSpeed ?? 0),
+    fanSpeedPercent,
     ledOn: String(d.lightStatus ?? '').toLowerCase() === 'open' || d.lightStatus === 1,
     cameraStreamUrl: String(d.cameraStreamUrl ?? ''),
     ifsBays: parseIfsBays(d),
@@ -309,6 +316,93 @@ export function queryTcp8899(ip: string, command = '~M115\r\n', timeoutMs = 3000
     });
     socket.on('error', (err) => reject(err));
   });
+}
+
+function checkTcpPort(ip: string, port: number, timeoutMs = 1600): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (open: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+    socket.connect(port, ip);
+  });
+}
+
+export interface PortScanResult {
+  port: number;
+  label: string;
+  open: boolean;
+}
+
+export async function scanPrinterPorts(ip: string): Promise<PortScanResult[]> {
+  const targets = [
+    { port: 8898, label: 'Stock HTTP API (LAN Mode)' },
+    { port: 8899, label: 'Stock TCP G-code' },
+    { port: 7125, label: 'Z-Mod / Moonraker API' },
+    { port: 80, label: 'Fluidd / Mainsail Web' },
+    { port: 8080, label: 'Câmera MJPEG (Opcional)' },
+  ];
+  return Promise.all(
+    targets.map(async (t) => ({
+      ...t,
+      open: await checkTcpPort(ip, t.port),
+    }))
+  );
+}
+
+/**
+ * Fallback telemetry over legacy TCP 8899 (~M105 + ~M27 + ~M119) when Stock LAN HTTP 8898 is closed.
+ */
+export async function getTcp8899Telemetry(ip: string): Promise<AD5XTelemetry> {
+  const m105 = await queryTcp8899(ip, '~M105\r\n', 2500);
+  let m27 = '';
+  try {
+    m27 = await queryTcp8899(ip, '~M27\r\n', 2500);
+  } catch {
+    // ignore
+  }
+  const t0Match = m105.match(/T0?:([\d.]+)\s*\/\s*([\d.]+)/i);
+  const bMatch = m105.match(/B:([\d.]+)\s*\/\s*([\d.]+)/i);
+  const progMatch = m27.match(/SD printing byte\s+(\d+)\s*\/\s*(\d+)/i);
+  const layerMatch = m27.match(/Layer:\s*(\d+)\s*\/\s*(\d+)/i);
+
+  const curBytes = progMatch ? Number(progMatch[1]) : 0;
+  const totBytes = progMatch ? Number(progMatch[2]) : 0;
+  const progress = totBytes > 0 ? Math.round((curBytes / totBytes) * 100) : 0;
+  const isPrinting = totBytes > 0 && curBytes < totBytes;
+
+  return {
+    online: true,
+    printerName: 'Flashforge AD5X (TCP 8899 Fallback)',
+    firmwareVersion: 'Stock FW (Ative LAN Mode ou Z-Mod p/ IFS completo)',
+    status: isPrinting ? 'printing' : 'idle',
+    nozzleTemp: t0Match ? Number(t0Match[1]) : 0,
+    nozzleTarget: t0Match ? Number(t0Match[2]) : 0,
+    bedTemp: bMatch ? Number(bMatch[1]) : 0,
+    bedTarget: bMatch ? Number(bMatch[2]) : 0,
+    progress,
+    currentLayer: layerMatch ? Number(layerMatch[1]) : 0,
+    totalLayers: layerMatch ? Number(layerMatch[2]) : 0,
+    currentFile: isPrinting ? 'Impressão ativa (TCP 8899)' : '',
+    fanSpeedPercent: 0,
+    ledOn: false,
+    cameraStreamUrl: '',
+    ifsBays: [1, 2, 3, 4].map((slotId) => ({
+      slotId,
+      loaded: true,
+      materialName: 'IFS (via 8898/Z-Mod)',
+      colorHex: '#64748b',
+      active: false,
+    })),
+  };
 }
 
 export function discoverAD5XPrinters(timeoutMs = 2500): Promise<DiscoveredPrinter[]> {

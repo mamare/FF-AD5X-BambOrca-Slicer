@@ -508,6 +508,36 @@ gcode:
 `;
 }
 
+/**
+ * Generates an authentic QuickSwap-5X `filament.json` configuration for AD5X + Z-Mod (Nopoop mode).
+ * Uses QuickSwap's recommended `filament_unload_before_cutting: 20` and `filament_extruder_speed = round(MVS * 24.95)`.
+ */
+export function generateQuickSwapFilamentJson(flush: FlushSettings, slots: IfsSlot[]): string {
+  const byMaterial: Record<string, Record<string, number>> = {
+    default: {
+      filament_unload_before_cutting: Math.max(16, Math.min(22, flush.retractBeforeCutMm || 20)),
+      filament_unload_after_cutting: 1,
+      nozzle_cleaning_length: 22,
+      filament_unload_into_tube: 65,
+      filament_unload_after_drop: 8,
+      filament_ifs_speed: flush.ifsFeedSpeedMmMin || 2600,
+      filament_extruder_speed: 450,
+    },
+  };
+
+  for (const s of slots) {
+    const key = s.material.toUpperCase();
+    const isFlexible = key.includes('TPU');
+    byMaterial[key] = {
+      filament_unload_before_cutting: isFlexible ? 0 : Math.max(16, Math.min(22, flush.retractBeforeCutMm || 20)),
+      filament_ifs_speed: isFlexible ? 900 : flush.ifsFeedSpeedMmMin || 2600,
+      filament_extruder_speed: Math.round(s.maxVolumetricSpeed * 24.95),
+    };
+  }
+
+  return JSON.stringify(byMaterial, null, 2);
+}
+
 export function buildOrcaProfileBundle(
   nozzleSize: NozzleSize,
   firmwareMode: FirmwareMode,

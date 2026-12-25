@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import {
@@ -7,10 +7,13 @@ import {
   type AgentChatMessage,
   type AgentProviderConfig,
 } from './agentBridge';
+import { startRtspToMjpegProxy, stopRtspProxy } from './cameraProxy';
 import {
   discoverAD5XPrinters,
   getAD5XDetail,
+  getTcp8899Telemetry,
   queryTcp8899,
+  scanPrinterPorts,
   sendAD5XControl,
   uploadAndPrintAD5X,
   type AD5XConnectionConfig,
@@ -224,6 +227,25 @@ function registerIpcHandlers(): void {
     }
   });
 
+  ipcMain.handle('ad5x:tcp-telemetry', async (_event, ip: string) => {
+    try {
+      const data = await getTcp8899Telemetry(ip);
+      return { ok: true, data };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('ad5x:scan-ports', (_event, ip: string) => scanPrinterPorts(ip));
+
+  ipcMain.handle('shell:open-external', async (_event, url: string) => {
+    if (typeof url === 'string' && /^https?:\/\//i.test(url)) {
+      await shell.openExternal(url);
+      return true;
+    }
+    return false;
+  });
+
   ipcMain.handle('moonraker:detail', async (_event, ip: string, port = 7125) => {
     try {
       const data = await getMoonrakerDetail(ip, port);
@@ -274,6 +296,11 @@ function registerIpcHandlers(): void {
     (_event, config: AgentProviderConfig, messages: AgentChatMessage[]) =>
       chatWithLocalLlm(config, messages)
   );
+  ipcMain.handle('camera:start-rtsp', (_event, rtspUrl: string) => startRtspToMjpegProxy(rtspUrl));
+  ipcMain.handle('camera:stop-rtsp', () => {
+    stopRtspProxy();
+    return true;
+  });
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -299,6 +326,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on('window-all-closed', () => {
+    stopRtspProxy();
     if (process.platform !== 'darwin') {
       app.quit();
     }

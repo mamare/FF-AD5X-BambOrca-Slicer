@@ -3,9 +3,11 @@ import {
   CheckCircle2,
   Cpu,
   Download,
+  ExternalLink,
   Flame,
   FolderSearch,
   Lightbulb,
+  Network,
   Pause,
   Play,
   Radar,
@@ -20,7 +22,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { useState } from 'react';
-import { generateZModQuickSwapConfig } from '../data/ad5xPresets';
+import { generateQuickSwapFilamentJson, generateZModQuickSwapConfig } from '../data/ad5xPresets';
 import { triggerDesktopOrBrowserDownload } from '../engine/export3mf';
 import type {
   AD5XTelemetry,
@@ -31,6 +33,7 @@ import type {
   PrintJobRecord,
   SliceResult,
 } from '../types/slicer';
+import { CameraMonitorCard } from './CameraMonitorCard';
 
 interface DevicePanelProps {
   connection: PrinterConnectionSettings;
@@ -38,7 +41,9 @@ interface DevicePanelProps {
   telemetry: AD5XTelemetry;
   onRefreshTelemetry: () => void;
   onSendControl: (cmd: 'pause' | 'resume' | 'cancel' | 'led_on' | 'led_off') => void;
+  onSendMoonrakerMacro: (script: string) => void;
   onSendSlicedPrint: (mapping: Record<number, number>, printNow: boolean) => void;
+  onAnalyzeCameraSnapshot: (base64Jpeg: string, modeLabel: string) => Promise<string>;
   firmwareMode: FirmwareMode;
   onFirmwareModeChange: (mode: FirmwareMode) => void;
   slots: IfsSlot[];
@@ -46,7 +51,32 @@ interface DevicePanelProps {
   sliceResult: SliceResult | null;
   jobHistory: PrintJobRecord[];
   statusLog: string;
+  livePolling: boolean;
+  onToggleLivePolling: (v: boolean) => void;
 }
+
+const ZMOD_STEPS = [
+  {
+    id: 'usb_fat32',
+    title: '1. Formate um pendrive em FAT32 e baixe o Z-Mod oficial para AD5X',
+    detail: 'Baixe o arquivo AD5X-zmod-*.tgz na página Releases do ghzserg/zmod e copie para a raiz do pendrive (sem descompactar).',
+  },
+  {
+    id: 'usb_flash',
+    title: '2. Instale na AD5X (100% reversível para Stock depois)',
+    detail: 'Desligue a AD5X, espete o pendrive, ligue a impressora e aguarde reiniciar. Retire o pendrive e reinicie novamente.',
+  },
+  {
+    id: 'fluidd_update',
+    title: '3. Conecte aqui pela porta 7125 (Moonraker) e atualize módulos no Fluidd',
+    detail: 'Abra http://IP_DA_AD5X no navegador ou clique em "Testar Portas" aqui ao lado — a porta 7125 ficará VERDE.',
+  },
+  {
+    id: 'nopoop_quickswap',
+    title: '4. Desative o Poop fixo de 90mm×2 e instale o QuickSwap-5X',
+    detail: 'Execute USE_TRASH_ON_PRINT=0 + FIX_SCV=1 + LOAD_ZOFFSET=1 em 1 clique abaixo, ative GuppyScreen/DISPLAY_OFF e instale o plugin QuickSwap-5X com nosso filament.json!',
+  },
+];
 
 export function DevicePanel({
   connection,
@@ -54,7 +84,9 @@ export function DevicePanel({
   telemetry,
   onRefreshTelemetry,
   onSendControl,
+  onSendMoonrakerMacro,
   onSendSlicedPrint,
+  onAnalyzeCameraSnapshot,
   firmwareMode,
   onFirmwareModeChange,
   slots,
@@ -62,12 +94,26 @@ export function DevicePanel({
   sliceResult,
   jobHistory,
   statusLog,
+  livePolling,
+  onToggleLivePolling,
 }: DevicePanelProps) {
   const [discovering, setDiscovering] = useState(false);
   const [discovered, setDiscovered] = useState<Array<{ ip: string; name: string; serialNumber: string }>>([]);
+  const [scanningPorts, setScanningPorts] = useState(false);
+  const [portResults, setPortResults] = useState<Array<{ port: number; label: string; open: boolean }>>([]);
   const [orcaInfo, setOrcaInfo] = useState<{ detected: boolean; version: string; label: string } | null>(null);
   const [slotMap, setSlotMap] = useState<Record<number, number>>({ 0: 1, 1: 2, 2: 3, 3: 4 });
   const [showMacroPreview, setShowMacroPreview] = useState(false);
+  const [consoleCmd, setConsoleCmd] = useState('');
+  const [checkedSteps, setCheckedSteps] = useState<Record<string, boolean>>({});
+
+  const openExternal = (url: string) => {
+    if (window.electronAPI?.openExternalUrl) {
+      void window.electronAPI.openExternalUrl(url);
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
 
   const handleDiscover = async () => {
     setDiscovering(true);
@@ -76,10 +122,28 @@ export function DevicePanel({
         const list = await window.electronAPI.discoverAD5X();
         setDiscovered(list);
       } else {
-        setDiscovered([{ ip: '192.168.1.58', name: 'Flashforge AD5X (Simulado)', serialNumber: 'SNAD5X2026001' }]);
+        setDiscovered([{ ip: '192.168.100.222', name: 'Flashforge AD5X (Simulado)', serialNumber: 'SNAD5X2026001' }]);
       }
     } finally {
       setDiscovering(false);
+    }
+  };
+
+  const handleScanPorts = async () => {
+    if (!connection.ip) return;
+    setScanningPorts(true);
+    try {
+      if (window.electronAPI?.scanPrinterPorts) {
+        const res = await window.electronAPI.scanPrinterPorts(connection.ip);
+        setPortResults(res);
+        const hasMoonraker = res.find((p) => p.port === 7125 && p.open);
+        if (hasMoonraker) {
+          onUpdateConnection({ protocol: 'moonraker_7125', port: 7125, simulationMode: false });
+          onFirmwareModeChange('zmod_quickswap');
+        }
+      }
+    } finally {
+      setScanningPorts(false);
     }
   };
 
@@ -118,6 +182,23 @@ export function DevicePanel({
     });
   };
 
+  const handleDownloadQuickSwapJson = async () => {
+    const json = generateQuickSwapFilamentJson(flush, slots);
+    await triggerDesktopOrBrowserDownload({
+      fileName: 'filament.json',
+      data: json,
+      filters: [{ name: 'QuickSwap-5X Filament JSON (.json)', extensions: ['json'] }],
+    });
+  };
+
+  const handleConsoleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cmd = consoleCmd.trim();
+    if (!cmd) return;
+    onSendMoonrakerMacro(cmd);
+    setConsoleCmd('');
+  };
+
   return (
     <div className="flex-1 h-full bg-[#16181c] overflow-y-auto p-6">
       <div className="max-w-6xl mx-auto space-y-6">
@@ -134,15 +215,26 @@ export function DevicePanel({
                 )}
                 <h2 className="text-[14px] font-bold text-white">Conexão LAN — Flashforge AD5X</h2>
               </div>
-              <label className="flex items-center gap-1.5 text-[11px] text-[#34d399] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={connection.simulationMode}
-                  onChange={(e) => onUpdateConnection({ simulationMode: e.target.checked })}
-                  className="accent-[#00b36b]"
-                />
-                <span>Modo Simulação</span>
-              </label>
+              <div className="flex items-center gap-3">
+                <label className="flex items-center gap-1.5 text-[11px] text-[#38bdf8] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={livePolling}
+                    onChange={(e) => onToggleLivePolling(e.target.checked)}
+                    className="accent-[#00b36b]"
+                  />
+                  <span>Auto 3s</span>
+                </label>
+                <label className="flex items-center gap-1.5 text-[11px] text-[#34d399] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={connection.simulationMode}
+                    onChange={(e) => onUpdateConnection({ simulationMode: e.target.checked })}
+                    className="accent-[#00b36b]"
+                  />
+                  <span>Simulação</span>
+                </label>
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-1.5 bg-[#131519] p-1 rounded-lg border border-[#2b303a]">
@@ -157,7 +249,7 @@ export function DevicePanel({
                     : 'text-[#8c95a6] hover:text-white'
                 }`}
               >
-                Firmware Stock (Porta 8898)
+                Firmware Stock (8898/8899)
               </button>
               <button
                 onClick={() => {
@@ -179,7 +271,7 @@ export function DevicePanel({
                 <span className="text-[#9aa3b2] text-[11px]">IP da AD5X na Rede Local</span>
                 <input
                   type="text"
-                  placeholder="192.168.1.58"
+                  placeholder="192.168.100.222"
                   value={connection.ip}
                   onChange={(e) => onUpdateConnection({ ip: e.target.value })}
                   className="w-full bg-[#131519] border border-[#323846] rounded px-2.5 py-1.5 font-mono-num text-white"
@@ -190,7 +282,7 @@ export function DevicePanel({
                 <input
                   type="number"
                   value={connection.port}
-                  onChange={(e) => onUpdateConnection({ port: Number(e.target.value) || 8898 })}
+                  onChange={(e) => onUpdateConnection({ port: Number(e.target.value) || 7125 })}
                   className="w-full bg-[#131519] border border-[#323846] rounded px-2.5 py-1.5 font-mono-num text-white"
                 />
               </label>
@@ -199,7 +291,7 @@ export function DevicePanel({
             {connection.protocol === 'stock_8898' && (
               <div className="grid grid-cols-2 gap-2.5 text-[12px]">
                 <label className="space-y-1">
-                  <span className="text-[#9aa3b2] text-[11px]">Número de Série (Tela AD5X)</span>
+                  <span className="text-[#9aa3b2] text-[11px]">Número de Série</span>
                   <input
                     type="text"
                     placeholder="SN..."
@@ -209,10 +301,10 @@ export function DevicePanel({
                   />
                 </label>
                 <label className="space-y-1">
-                  <span className="text-[#9aa3b2] text-[11px]">Check Code (LAN Code)</span>
+                  <span className="text-[#9aa3b2] text-[11px]">Check Code (LAN Mode)</span>
                   <input
                     type="password"
-                    placeholder="Código de verificação"
+                    placeholder="Código da tela AD5X"
                     value={connection.checkCode}
                     onChange={(e) => onUpdateConnection({ checkCode: e.target.value })}
                     className="w-full bg-[#131519] border border-[#323846] rounded px-2.5 py-1.5 font-mono-num text-white"
@@ -221,23 +313,49 @@ export function DevicePanel({
               </div>
             )}
 
-            <div className="flex items-center gap-2">
+            <div className="grid grid-cols-3 gap-1.5">
               <button
                 onClick={handleDiscover}
                 disabled={discovering}
-                className="flex-1 py-1.5 px-3 rounded bg-[#252932] hover:bg-[#303643] border border-[#384050] text-[12px] text-[#e5e7eb] flex items-center justify-center gap-1.5 cursor-pointer"
+                className="py-1.5 px-2 rounded bg-[#252932] hover:bg-[#303643] border border-[#384050] text-[11px] text-[#e5e7eb] flex items-center justify-center gap-1 cursor-pointer"
               >
                 <Radar className={`w-3.5 h-3.5 text-[#38bdf8] ${discovering ? 'animate-spin' : ''}`} />
-                <span>{discovering ? 'Buscando LAN...' : 'Descobrir AD5X'}</span>
+                <span>Descobrir</span>
+              </button>
+              <button
+                onClick={handleScanPorts}
+                disabled={scanningPorts}
+                className="py-1.5 px-2 rounded bg-[#252932] hover:bg-[#303643] border border-[#384050] text-[11px] text-[#e5e7eb] flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <Network className="w-3.5 h-3.5 text-[#f59e0b]" />
+                <span>{scanningPorts ? 'Testando...' : 'Testar Portas'}</span>
               </button>
               <button
                 onClick={onRefreshTelemetry}
-                className="flex-1 py-1.5 px-3 rounded bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] font-semibold text-[12px] flex items-center justify-center gap-1.5 cursor-pointer"
+                className="py-1.5 px-2 rounded bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] font-semibold text-[11px] flex items-center justify-center gap-1 cursor-pointer"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
-                <span>Conectar / Ler Status</span>
+                <span>Conectar</span>
               </button>
             </div>
+
+            {portResults.length > 0 && (
+              <div className="bg-[#131519] border border-[#2a2f3a] rounded-lg p-2.5 space-y-1 text-[11px]">
+                <div className="text-[10px] uppercase tracking-wider text-[#8c95a6] font-semibold">
+                  Diagnóstico de Portas em {connection.ip}
+                </div>
+                {portResults.map((p) => (
+                  <div key={p.port} className="flex items-center justify-between font-mono-num">
+                    <span className="text-[#cbd5e1]">
+                      :{p.port} <span className="text-[#7c8596]">({p.label})</span>
+                    </span>
+                    <span className={p.open ? 'text-[#34d399] font-semibold' : 'text-[#6c7586]'}>
+                      {p.open ? 'ABERTA' : 'FECHADA'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             {discovered.length > 0 && (
               <div className="space-y-1">
@@ -260,7 +378,7 @@ export function DevicePanel({
             )}
 
             {statusLog && (
-              <div className="text-[11px] font-mono-num bg-[#131519] border border-[#2a2f3a] rounded px-2.5 py-2 text-[#9aa3b2]">
+              <div className="text-[11px] font-mono-num bg-[#131519] border border-[#2a2f3a] rounded px-2.5 py-2 text-[#9aa3b2] whitespace-pre-wrap">
                 {statusLog}
               </div>
             )}
@@ -291,8 +409,17 @@ export function DevicePanel({
                 </span>
               </div>
 
-              {/* Quick Printer Controls */}
               <div className="flex items-center gap-1.5">
+                {connection.protocol === 'moonraker_7125' && connection.ip && (
+                  <button
+                    onClick={() => openExternal(`http://${connection.ip}`)}
+                    title="Abrir Fluidd no navegador"
+                    className="px-2.5 py-1.5 rounded bg-[#252932] hover:bg-[#313744] text-[#38bdf8] border border-[#353b48] text-[11px] flex items-center gap-1 cursor-pointer"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Fluidd</span>
+                  </button>
+                )}
                 <button
                   onClick={() => onSendControl(telemetry.status === 'paused' ? 'resume' : 'pause')}
                   title="Pausar / Retomar"
@@ -377,9 +504,7 @@ export function DevicePanel({
                   <div
                     key={bay.slotId}
                     className={`rounded-md p-2.5 border text-center space-y-1 ${
-                      bay.active
-                        ? 'bg-[#00b36b]/12 border-[#00b36b]'
-                        : 'bg-[#1c1f26] border-[#2e3340]'
+                      bay.active ? 'bg-[#00b36b]/12 border-[#00b36b]' : 'bg-[#1c1f26] border-[#2e3340]'
                     }`}
                   >
                     <div className="flex items-center justify-center gap-1.5">
@@ -446,73 +571,190 @@ export function DevicePanel({
           </div>
         </div>
 
-        {/* Bottom Row: Z-Mod / QuickSwap-5X Optimization Hub + Orca CLI + Job History */}
+        {/* Real Multi-Source Camera & Ollama Vision Monitor */}
+        <CameraMonitorCard
+          printerIp={connection.ip}
+          defaultMjpegUrl={telemetry.cameraStreamUrl}
+          isPrinting={telemetry.status === 'printing'}
+          onAnalyzeSnapshot={onAnalyzeCameraSnapshot}
+          onOpenExternal={openExternal}
+        />
+
+        {/* Bottom Row: Complete Z-Mod + QuickSwap-5X Upgrade Wizard & Klipper Console + Orca CLI */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Z-Mod + QuickSwap-5X + KAMP Firmware Optimization Hub */}
+          {/* Z-Mod + QuickSwap-5X + Nopoop Upgrade & Control Center */}
           <div className="lg:col-span-7 bg-[#1b1e24] border border-[#2f3542] rounded-xl p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Zap className="w-4 h-4 text-[#00c978]" />
                 <h3 className="text-[14px] font-bold text-white">
-                  Central de Otimização de Performance & Firmware (Stock vs Z-Mod + QuickSwap-5X)
+                  Kit Upgrade AD5X — Z-Mod + Nopoop + QuickSwap-5X (Fim dos 90mm×2!)
                 </h3>
               </div>
               <span className="text-[10px] font-mono-num px-2 py-0.5 rounded bg-[#00b36b]/15 text-[#34d399]">
-                Economia de até 60% na purga
+                Economia de 55–80% na purga
               </span>
             </div>
 
             <div className="grid grid-cols-3 gap-2.5 text-[11px]">
               <div className="bg-[#14161a] border border-[#2b303a] rounded-lg p-3">
-                <div className="text-[#8c95a6]">Tempo por Troca IFS</div>
+                <div className="text-[#8c95a6]">Poop por Troca</div>
                 <div className="font-mono-num text-[14px] font-bold text-white mt-1">
-                  66s <span className="text-[#00c978]">→ 38s</span>
+                  180mm <span className="text-[#00c978]">→ 0mm*</span>
                 </div>
-                <div className="text-[10px] text-[#6c7586] mt-0.5">Com QuickSwap-5X paralelo</div>
+                <div className="text-[10px] text-[#6c7586] mt-0.5">USE_TRASH_ON_PRINT=0</div>
               </div>
               <div className="bg-[#14161a] border border-[#2b303a] rounded-lg p-3">
                 <div className="text-[#8c95a6]">Retract-Before-Cut</div>
                 <div className="font-mono-num text-[14px] font-bold text-white mt-1">
-                  0mm <span className="text-[#00c978]">→ 16mm</span>
+                  0mm <span className="text-[#00c978]">→ 20mm</span>
                 </div>
-                <div className="text-[10px] text-[#6c7586] mt-0.5">Reduz ~45–60% do "poop"</div>
+                <div className="text-[10px] text-[#6c7586] mt-0.5">QuickSwap filament.json</div>
               </div>
               <div className="bg-[#14161a] border border-[#2b303a] rounded-lg p-3">
-                <div className="text-[#8c95a6]">Nivelamento KAMP</div>
+                <div className="text-[#8c95a6]">Tempo por Troca</div>
                 <div className="font-mono-num text-[14px] font-bold text-white mt-1">
-                  Mesa toda <span className="text-[#00c978]">→ Só peça</span>
+                  66s <span className="text-[#00c978]">→ 38s</span>
                 </div>
-                <div className="text-[10px] text-[#6c7586] mt-0.5">Início 3× mais rápido</div>
+                <div className="text-[10px] text-[#6c7586] mt-0.5">Troca paralela + KAMP</div>
               </div>
             </div>
 
-            <div className="bg-[#14161a] border border-[#2b303a] rounded-lg p-3.5 text-[11px] text-[#cbd5e1] space-y-1.5">
-              <div className="font-semibold text-white flex items-center gap-1.5">
-                <ShieldCheck className="w-3.5 h-3.5 text-[#38bdf8]" />
-                <span>Roteiro Seguro para Evoluir sua AD5X (Sem Perder Garantia / Reversível):</span>
+            {/* Interactive Step-by-Step Z-Mod Installation Checklist */}
+            <div className="bg-[#14161a] border border-[#2b303a] rounded-lg p-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-white flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[#38bdf8]" />
+                  <span>Passo a Passo Seguro do Upgrade (Pendrive FAT32)</span>
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    onClick={() => openExternal('https://github.com/ghzserg/zmod/releases')}
+                    className="px-2 py-0.5 rounded bg-[#232833] hover:bg-[#2f3645] text-[#34d399] text-[10px] font-mono-num cursor-pointer"
+                  >
+                    Baixar Z-Mod ↗
+                  </button>
+                  <button
+                    onClick={() => openExternal('https://github.com/ninjamida/quickswap-5x')}
+                    className="px-2 py-0.5 rounded bg-[#232833] hover:bg-[#2f3645] text-[#7dd3fc] text-[10px] font-mono-num cursor-pointer"
+                  >
+                    QuickSwap-5X ↗
+                  </button>
+                  <button
+                    onClick={() => openExternal('https://github.com/ghzserg/zmod/wiki/Setup_en')}
+                    className="px-2 py-0.5 rounded bg-[#232833] hover:bg-[#2f3645] text-[#cbd5e1] text-[10px] font-mono-num cursor-pointer"
+                  >
+                    Wiki Oficial ↗
+                  </button>
+                </div>
               </div>
-              <p>
-                <b>Fase 1 (Hoje no Stock):</b> Use <code>.gcode.3mf</code> + Purga no Preenchimento + Matriz Perceptual 4×4 + Calibração de Fluxo/Temperatura aqui no app.
-              </p>
-              <p>
-                <b>Fase 2 (Quando quiser máximo desempenho):</b> Instale <b>Z-Mod</b> via pendrive (reversível para Stock) + plugin <b>QuickSwap-5X</b> + nosso pacote <code>ad5x_bamborca_macros.cfg</code> com Retract-Before-Cut, KAMP e Early Nozzle Park.
-              </p>
+
+              <div className="space-y-1.5">
+                {ZMOD_STEPS.map((st) => (
+                  <label
+                    key={st.id}
+                    className="flex items-start gap-2.5 p-2 rounded bg-[#1b1f27] border border-[#2a2f3a] cursor-pointer text-[11px]"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={Boolean(checkedSteps[st.id])}
+                      onChange={(e) => setCheckedSteps((prev) => ({ ...prev, [st.id]: e.target.checked }))}
+                      className="mt-0.5 accent-[#00b36b]"
+                    />
+                    <div>
+                      <div className={`font-semibold ${checkedSteps[st.id] ? 'line-through text-[#6c7586]' : 'text-white'}`}>
+                        {st.title}
+                      </div>
+                      <div className="text-[#9aa3b2] text-[10px] mt-0.5">{st.detail}</div>
+                    </div>
+                  </label>
+                ))}
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            {/* 1-Click Z-Mod / QuickSwap Moonraker Macros */}
+            <div className="space-y-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8c95a6]">
+                Comandos Z-Mod & QuickSwap-5X em 1 Clique (via Moonraker :7125)
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                {[
+                  {
+                    label: 'Zerar Poop do Firmware (Nopoop)',
+                    cmd: 'SAVE_ZMOD_DATA USE_TRASH_ON_PRINT=0',
+                  },
+                  {
+                    label: 'Ativar Fix SCV + Load Z-Offset',
+                    cmd: 'SAVE_ZMOD_DATA FIX_SCV=1 LOAD_ZOFFSET=1',
+                  },
+                  {
+                    label: 'Calibrar Input Shaper (X/Y)',
+                    cmd: 'ZSHAPER X=1 Y=1',
+                  },
+                  {
+                    label: 'QuickSwap: Calibrar Vel. IFS (C1)',
+                    cmd: 'QS_IFS_CALIBRATION_SPEED CHANNEL=1',
+                  },
+                  {
+                    label: 'QuickSwap: Calibrar Recuo Combinado',
+                    cmd: 'QS_IFS_CALIBRATION_COMBINED_UNLOAD',
+                  },
+                  {
+                    label: 'KAMP: Malha Adaptativa Agora',
+                    cmd: 'BED_MESH_CALIBRATE ADAPTIVE=1',
+                  },
+                ].map((m) => (
+                  <button
+                    key={m.cmd}
+                    onClick={() => onSendMoonrakerMacro(m.cmd)}
+                    title={m.cmd}
+                    className="text-left px-2.5 py-1.5 rounded bg-[#232732] hover:bg-[#2d3342] border border-[#343b49] text-[#e5e7eb] cursor-pointer"
+                  >
+                    <div className="font-medium text-white truncate">{m.label}</div>
+                    <div className="text-[9px] font-mono-num text-[#34d399] truncate">{m.cmd}</div>
+                  </button>
+                ))}
+              </div>
+
+              <form onSubmit={handleConsoleSubmit} className="flex items-center gap-1.5 pt-1">
+                <input
+                  type="text"
+                  value={consoleCmd}
+                  onChange={(e) => setConsoleCmd(e.target.value)}
+                  placeholder="Console Klipper direto (ex: M115, SAVE_ZMOD_DATA, ZFLASH)..."
+                  className="flex-1 bg-[#131519] border border-[#323846] rounded px-2.5 py-1.5 font-mono-num text-[11px] text-white"
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-1.5 rounded bg-[#252932] hover:bg-[#313744] border border-[#384050] text-[#34d399] text-[11px] font-semibold cursor-pointer"
+                >
+                  Enviar
+                </button>
+              </form>
+            </div>
+
+            {/* Config File Downloads */}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
               <button
-                onClick={handleDownloadZModCfg}
-                className="px-3.5 py-1.5 rounded bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] font-semibold text-[12px] flex items-center gap-1.5 cursor-pointer"
+                onClick={handleDownloadQuickSwapJson}
+                className="px-3 py-1.5 rounded bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] font-semibold text-[11px] flex items-center gap-1.5 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Baixar ad5x_bamborca_macros.cfg (Z-Mod / QuickSwap)</span>
+                <span>Baixar filament.json (QuickSwap-5X)</span>
+              </button>
+              <button
+                onClick={handleDownloadZModCfg}
+                className="px-3 py-1.5 rounded bg-[#252932] hover:bg-[#313744] border border-[#00b36b]/40 text-[#34d399] font-semibold text-[11px] flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Baixar ad5x_bamborca_macros.cfg</span>
               </button>
               <button
                 onClick={() => setShowMacroPreview((v) => !v)}
-                className="px-3 py-1.5 rounded bg-[#252932] hover:bg-[#313744] text-[#d1d5db] text-[12px] flex items-center gap-1.5 cursor-pointer"
+                className="px-2.5 py-1.5 rounded bg-[#252932] hover:bg-[#313744] text-[#d1d5db] text-[11px] flex items-center gap-1 cursor-pointer"
               >
                 <Terminal className="w-3.5 h-3.5 text-[#38bdf8]" />
-                <span>{showMacroPreview ? 'Ocultar Macros' : 'Ver Código Klipper'}</span>
+                <span>{showMacroPreview ? 'Ocultar' : 'Ver Código'}</span>
               </button>
             </div>
 
@@ -531,7 +773,8 @@ export function DevicePanel({
                 <h3 className="text-[13px] font-bold text-white">Motor de Fatiamento Externo (OrcaSlicer CLI)</h3>
               </div>
               <p className="text-[11px] text-[#9aa3b2]">
-                O app já possui motor nativo instantâneo. Opcionalmente, vincule o <code>orca-slicer.exe</code> do Windows para fatiar malhas complexas com árvores orgânicas do Orca real usando nossos perfis AD5X.
+                Vincule o <code>orca-slicer.exe</code> do Windows para exportar/fatiar com nossos perfis confiáveis
+                AD5X Z-Mod + QuickSwap-5X (além do motor nativo instantâneo).
               </p>
               <div className="flex items-center gap-1.5">
                 <input
@@ -575,7 +818,7 @@ export function DevicePanel({
               {jobHistory.length === 0 ? (
                 <p className="text-[11px] text-[#6c7586]">Nenhum trabalho enviado nesta sessão ainda.</p>
               ) : (
-                <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                <div className="space-y-1.5 max-h-56 overflow-y-auto">
                   {jobHistory.map((job) => (
                     <div
                       key={job.id}
