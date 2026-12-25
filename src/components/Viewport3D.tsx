@@ -838,7 +838,7 @@ export function Viewport3D({
       )}
 
       {/* Top Floating Bambu/Orca Studio Toolbar */}
-      <div className="absolute top-3 left-1/2 -translate-x-1/2 flex flex-wrap items-center justify-center gap-1 bg-[#1e2127]/95 backdrop-blur-md border border-[#313642] rounded-lg px-2 py-1 shadow-xl z-10 max-w-[calc(100%-24px)]">
+      <div className="absolute top-3 left-1/2 -translate-x-1/2 flex flex-nowrap items-center justify-center gap-1 bg-[#1e2127]/95 backdrop-blur-md border border-[#313642] rounded-lg px-2 py-1 shadow-xl z-10 max-w-[calc(100%-24px)]">
         <button
           id="btn-import-model"
           onClick={onImportModel}
@@ -856,7 +856,7 @@ export function Viewport3D({
             className="flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap text-[#d1d5db] hover:bg-[#2a2f3a] transition-colors cursor-pointer"
           >
             <Box className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
-            <span>Modelos</span>
+            <span className="hidden xl:inline">Modelos</span>
           </button>
           {showSampleMenu && (
             <div className="absolute left-0 top-9 w-56 bg-[#1e2127] border border-[#353b48] rounded-lg shadow-2xl p-1 z-30">
@@ -913,7 +913,7 @@ export function Viewport3D({
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden 2xl:inline">{tool.label}</span>
+                  <span className="hidden">{tool.label}</span>
                 </button>
               );
             })}
@@ -1009,7 +1009,7 @@ export function Viewport3D({
 
       {/* Floating Tool Contextual Popover */}
       {mode === 'prepare' && selectedModel && activeTool !== 'none' && (
-        <div className="absolute top-16 left-1/2 -translate-x-1/2 bg-[#1e2127]/95 backdrop-blur-md border border-[#353b48] rounded-lg px-3.5 py-2.5 shadow-2xl z-10 min-w-[360px]">
+        <div className="absolute top-14 left-1/2 -translate-x-1/2 bg-[#1e2127]/95 backdrop-blur-md border border-[#353b48] rounded-lg px-3.5 py-2.5 shadow-2xl z-10 min-w-[360px]">
           {activeTool === 'move' && (
             <div className="flex items-center gap-3 text-[12px]">
               <span className="text-[#00c978] font-semibold text-[11px]">Gizmo 3D + mm</span>
