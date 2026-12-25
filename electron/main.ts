@@ -7,6 +7,11 @@ import {
   type AgentChatMessage,
   type AgentProviderConfig,
 } from './agentBridge';
+import {
+  checkAiSegmenterHealth,
+  openAiSegmenterFolder,
+  runAiMeshSegmentation,
+} from './aiSegmenter';
 import { startRtspToMjpegProxy, stopRtspProxy } from './cameraProxy';
 import {
   discoverAD5XPrinters,
@@ -102,7 +107,7 @@ function registerIpcHandlers(): void {
       title: 'Importar Modelo 3D para Flashforge AD5X',
       properties: ['openFile'],
       filters: [
-        { name: 'Modelos 3D (STL, OBJ, 3MF)', extensions: ['stl', 'obj', '3mf'] },
+        { name: 'Modelos 3D (GLB, GLTF, FBX, STL, OBJ, 3MF)', extensions: ['glb', 'gltf', 'fbx', 'stl', 'obj', '3mf'] },
         { name: 'Todos os arquivos', extensions: ['*'] },
       ],
     });
@@ -324,6 +329,25 @@ function registerIpcHandlers(): void {
     stopRtspProxy();
     return true;
   });
+  ipcMain.handle('aiSeg:health', (_event, endpointUrl: string, apiKey?: string) =>
+    checkAiSegmenterHealth(endpointUrl, apiKey)
+  );
+  ipcMain.handle(
+    'aiSeg:segment',
+    (
+      _event,
+      payload: {
+        endpointUrl: string;
+        apiKey?: string;
+        modelBytes: Uint8Array;
+        fileName: string;
+        numParts: number;
+        numIfsColors: number;
+        backend: string;
+      }
+    ) => runAiMeshSegmentation(payload)
+  );
+  ipcMain.handle('aiSeg:open-folder', () => openAiSegmenterFolder());
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();

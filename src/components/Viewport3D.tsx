@@ -14,14 +14,17 @@ import {
   Play,
   RotateCw,
   Scissors,
+  Sparkles,
   SquareDashedBottom,
   Trash2,
 } from 'lucide-react';
+import type { ReactNode } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { AD5X_SPECS } from '../data/ad5xPresets';
+import { applyRegionsToFaceSlotMap, paintSphericalBrush } from '../engine/meshSegmenter';
 import type {
   AppTab,
   FlushSettings,
@@ -52,6 +55,10 @@ interface Viewport3DProps {
   onPreviewLayerChange: (layer: number) => void;
   previewColorMode: PreviewColorMode;
   onPreviewColorModeChange: (mode: PreviewColorMode) => void;
+  colorViewMode?: 'real_colors' | 'ifs_slots';
+  autoSegmentOpen?: boolean;
+  onToggleAutoSegment?: () => void;
+  children?: ReactNode;
 }
 
 const LINE_TYPE_COLORS: Record<LineType, number> = {
@@ -130,30 +137,93 @@ function createAD5XBedTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-/** Colors each triangle vertex according to per-face painted map, height colorBands, or base slotIndex. */
-function buildColoredMeshGeometry(model: SceneModel, slots: IfsSlot[]): THREE.BufferGeometry {
+/**
+ * Colors each triangle vertex according to:
+ * - `real_colors` mode: fine-brush overrides > N-color segmented regions > original GLB/FBX/Reference-Photo Vertex Colors > Z-bands > slot
+ * - `ifs_slots` mode: pure 4-color AD5X IFS channel preview (C1..C4)
+ */
+function buildColoredMeshGeometry(
+  model: SceneModel,
+  slots: IfsSlot[],
+  colorViewMode: 'real_colors' | 'ifs_slots' = 'real_colors'
+): THREE.BufferGeometry {
   const geo = model.geometry.clone();
   const pos = geo.attributes.position;
+  const triCount = Math.floor(pos.count / 3);
   const colors = new Float32Array(pos.count * 3);
   const c = new THREE.Color();
   const faceMap = model.faceSlotMap;
+  const origRgb = model.triangleColorsRgb;
 
-  for (let i = 0; i < pos.count; i++) {
-    const faceIdx = Math.floor(i / 3);
-    let slotIdx: 0 | 1 | 2 | 3 = model.slotIndex;
-
-    if (faceMap && faceMap[faceIdx] !== undefined) {
-      slotIdx = faceMap[faceIdx];
-    } else if (model.colorBands.length > 0) {
-      const z = pos.getZ(i);
-      for (const band of model.colorBands) {
-        if (z >= band.minZ - 0.01 && z <= band.maxZ + 0.01) {
-          slotIdx = band.slotIndex;
-          break;
+  // Map triangle -> region color & default region slot for fast O(1) lookup
+  let triRegionHex: string[] | null = null;
+  let triRegionSlot: Int8Array | null = null;
+  if (colorViewMode === 'real_colors' && model.segmentedRegions && model.segmentedRegions.length > 0) {
+    triRegionHex = new Array<string>(triCount);
+    triRegionSlot = new Int8Array(triCount).fill(-1);
+    for (const reg of model.segmentedRegions) {
+      for (const ti of reg.triangleIndices) {
+        if (ti >= 0 && ti < triCount) {
+          triRegionHex[ti] = reg.colorHex;
+          triRegionSlot[ti] = reg.assignedSlot;
         }
       }
     }
-    c.set(slots[slotIdx]?.colorHex ?? '#00b36b');
+  }
+
+  for (let i = 0; i < pos.count; i++) {
+    const faceIdx = Math.floor(i / 3);
+
+    if (colorViewMode === 'real_colors') {
+      const paintedSlot = faceMap?.[faceIdx];
+      const regHex = triRegionHex?.[faceIdx];
+      const regSlot = triRegionSlot?.[faceIdx] ?? -1;
+
+      if (regHex) {
+        // If user manually touched up this face with the 3D brush to a different IFS slot, show the brush color!
+        if (paintedSlot !== undefined && regSlot !== -1 && paintedSlot !== regSlot) {
+          c.set(slots[paintedSlot]?.colorHex ?? regHex);
+        } else {
+          c.set(regHex);
+        }
+      } else if (paintedSlot !== undefined) {
+        c.set(slots[paintedSlot]?.colorHex ?? '#00b36b');
+      } else if (origRgb && faceIdx * 3 + 2 < origRgb.length) {
+        c.setRGB(
+          origRgb[faceIdx * 3] / 255,
+          origRgb[faceIdx * 3 + 1] / 255,
+          origRgb[faceIdx * 3 + 2] / 255,
+          THREE.SRGBColorSpace
+        );
+      } else {
+        let slotIdx: 0 | 1 | 2 | 3 = model.slotIndex;
+        if (model.colorBands.length > 0) {
+          const z = pos.getZ(i);
+          for (const band of model.colorBands) {
+            if (z >= band.minZ - 0.01 && z <= band.maxZ + 0.01) {
+              slotIdx = band.slotIndex;
+              break;
+            }
+          }
+        }
+        c.set(slots[slotIdx]?.colorHex ?? '#00b36b');
+      }
+    } else {
+      let slotIdx: 0 | 1 | 2 | 3 = model.slotIndex;
+      if (faceMap && faceMap[faceIdx] !== undefined) {
+        slotIdx = faceMap[faceIdx];
+      } else if (model.colorBands.length > 0) {
+        const z = pos.getZ(i);
+        for (const band of model.colorBands) {
+          if (z >= band.minZ - 0.01 && z <= band.maxZ + 0.01) {
+            slotIdx = band.slotIndex;
+            break;
+          }
+        }
+      }
+      c.set(slots[slotIdx]?.colorHex ?? '#00b36b');
+    }
+
     colors[i * 3] = c.r;
     colors[i * 3 + 1] = c.g;
     colors[i * 3 + 2] = c.b;
@@ -190,6 +260,10 @@ export function Viewport3D({
   onPreviewLayerChange,
   previewColorMode,
   onPreviewColorModeChange,
+  colorViewMode = 'real_colors',
+  autoSegmentOpen = false,
+  onToggleAutoSegment,
+  children,
 }: Viewport3DProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -202,8 +276,11 @@ export function Viewport3D({
 
   const [showSampleMenu, setShowSampleMenu] = useState(false);
   const [activeTool, setActiveTool] = useState<PrepareTool>('none');
-  const [paintMode, setPaintMode] = useState<'face_bucket' | 'height_band'>('face_bucket');
+  const [paintMode, setPaintMode] = useState<'sphere_brush' | 'region_fill' | 'face_bucket' | 'height_band'>(
+    'sphere_brush'
+  );
   const [paintSlot, setPaintSlot] = useState<0 | 1 | 2 | 3>(0);
+  const [brushRadiusMm, setBrushRadiusMm] = useState<number>(6);
   const [paintMinZ, setPaintMinZ] = useState(0);
   const [paintMaxZ, setPaintMaxZ] = useState(5);
   const [cutZ, setCutZ] = useState(6);
@@ -218,6 +295,7 @@ export function Viewport3D({
     activeTool,
     paintMode,
     paintSlot,
+    brushRadiusMm,
     models,
     selectedModelId,
     onSelectModel,
@@ -227,6 +305,7 @@ export function Viewport3D({
     activeTool,
     paintMode,
     paintSlot,
+    brushRadiusMm,
     models,
     selectedModelId,
     onSelectModel,
@@ -436,7 +515,32 @@ export function Viewport3D({
         return;
       }
 
-      // 2) 3D Face/Angle Bucket Painting for 4-color IFS!
+      // 2a) 3D Spherical Fine-Adjustment Brush!
+      if (cur.activeTool === 'paint' && cur.paintMode === 'sphere_brush' && hit.object) {
+        const localHit = hit.object.worldToLocal(hit.point.clone());
+        const nextMap = paintSphericalBrush(model, localHit, cur.brushRadiusMm, cur.paintSlot);
+        cur.onUpdateModel(mid, { faceSlotMap: nextMap });
+        return;
+      }
+
+      // 2b) 1-Click AI Segmented Region Repaint directly on the 3D mesh!
+      if (cur.activeTool === 'paint' && cur.paintMode === 'region_fill' && hit.faceIndex != null) {
+        if (model.segmentedRegions && model.segmentedRegions.length > 0) {
+          const hitReg = model.segmentedRegions.find((r) => r.triangleIndices.includes(hit.faceIndex!));
+          if (hitReg) {
+            const nextRegions = model.segmentedRegions.map((r) =>
+              r.id === hitReg.id ? { ...r, assignedSlot: cur.paintSlot } : r
+            );
+            cur.onUpdateModel(mid, {
+              segmentedRegions: nextRegions,
+              faceSlotMap: applyRegionsToFaceSlotMap(nextRegions),
+            });
+            return;
+          }
+        }
+      }
+
+      // 2c) 3D Face/Angle Bucket Painting for 4-color IFS!
       if (cur.activeTool === 'paint' && cur.paintMode === 'face_bucket' && hit.face && hit.faceIndex != null) {
         const geo = model.geometry;
         const posAttr = geo.attributes.position;
@@ -553,7 +657,7 @@ export function Viewport3D({
       }
       maxHeight = Math.max(maxHeight, model.dimensions[2] * model.scale[2]);
 
-      const coloredGeo = buildColoredMeshGeometry(model, slots);
+      const coloredGeo = buildColoredMeshGeometry(model, slots, colorViewMode);
       const isSel = model.id === selectedModelId;
       const mat = new THREE.MeshStandardMaterial({
         vertexColors: true,
@@ -613,7 +717,7 @@ export function Viewport3D({
         );
       }
     }
-  }, [models, selectedModelId, selectedModel, slots, mode, sliceResult, flush, activeTool, cutZ]);
+  }, [models, selectedModelId, selectedModel, slots, mode, sliceResult, flush, activeTool, cutZ, colorViewMode]);
 
   // Sync sliced toolpath lines in Preview mode (works for BOTH built-in & real OrcaSlicer C++ G-code!)
   useEffect(() => {
@@ -816,6 +920,21 @@ export function Viewport3D({
 
             <div className="w-px h-5 bg-[#313642] mx-0.5" />
 
+            {onToggleAutoSegment && (
+              <button
+                onClick={onToggleAutoSegment}
+                title="Auto-Segmentar 3D por IA / GLB / Foto de Referência + Multi-Partes (N-Cores)"
+                className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                  autoSegmentOpen
+                    ? 'bg-[#00b36b] text-[#0c1410]'
+                    : 'bg-[#00b36b]/15 text-[#34d399] border border-[#00b36b]/40 hover:bg-[#00b36b]/25'
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                <span>Segmentar IA</span>
+              </button>
+            )}
+
             <button
               disabled={models.length === 0}
               title="Auto-Organizar todos os objetos na mesa 220×220"
@@ -890,7 +1009,7 @@ export function Viewport3D({
 
       {/* Floating Tool Contextual Popover */}
       {mode === 'prepare' && selectedModel && activeTool !== 'none' && (
-        <div className="absolute top-16 left-1/2 -translate-x-1/2 bg-[#1e2127]/95 backdrop-blur-md border border-[#353b48] rounded-lg px-3.5 py-2.5 shadow-2xl z-10 min-w-[340px]">
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 bg-[#1e2127]/95 backdrop-blur-md border border-[#353b48] rounded-lg px-3.5 py-2.5 shadow-2xl z-10 min-w-[360px]">
           {activeTool === 'move' && (
             <div className="flex items-center gap-3 text-[12px]">
               <span className="text-[#00c978] font-semibold text-[11px]">Gizmo 3D + mm</span>
@@ -1011,24 +1130,24 @@ export function Viewport3D({
           {activeTool === 'paint' && (
             <div className="space-y-2 text-[12px]">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-white text-[11px]">Pintura 4-Cores IFS</span>
+                <span className="font-semibold text-white text-[11px]">Ajuste Fino & Pintura IFS</span>
                 <div className="flex gap-1 bg-[#14161a] p-0.5 rounded border border-[#2d323e] text-[10px]">
-                  <button
-                    onClick={() => setPaintMode('face_bucket')}
-                    className={`px-2 py-0.5 rounded cursor-pointer ${
-                      paintMode === 'face_bucket' ? 'bg-[#00b36b] text-[#0c1410] font-bold' : 'text-[#9aa3b2]'
-                    }`}
-                  >
-                    Balde 3D (Face)
-                  </button>
-                  <button
-                    onClick={() => setPaintMode('height_band')}
-                    className={`px-2 py-0.5 rounded cursor-pointer ${
-                      paintMode === 'height_band' ? 'bg-[#00b36b] text-[#0c1410] font-bold' : 'text-[#9aa3b2]'
-                    }`}
-                  >
-                    Faixa Altura (Z)
-                  </button>
+                  {[
+                    { id: 'sphere_brush' as const, label: 'Pincel 3D' },
+                    { id: 'region_fill' as const, label: 'Região IA' },
+                    { id: 'face_bucket' as const, label: 'Balde Face' },
+                    { id: 'height_band' as const, label: 'Faixa Z' },
+                  ].map((pm) => (
+                    <button
+                      key={pm.id}
+                      onClick={() => setPaintMode(pm.id)}
+                      className={`px-2 py-0.5 rounded cursor-pointer ${
+                        paintMode === pm.id ? 'bg-[#00b36b] text-[#0c1410] font-bold' : 'text-[#9aa3b2]'
+                      }`}
+                    >
+                      {pm.label}
+                    </button>
+                  ))}
                 </div>
               </div>
 
@@ -1047,21 +1166,47 @@ export function Viewport3D({
                     <span>C{s.slotId}</span>
                   </button>
                 ))}
+                {selectedModel.faceSlotMap && (
+                  <button
+                    onClick={() =>
+                      onUpdateModel(selectedModel.id, { faceSlotMap: undefined, segmentedRegions: undefined })
+                    }
+                    className="ml-auto px-2 py-1 rounded bg-[#2a2f3a] text-[#f87171] text-[10px] shrink-0 cursor-pointer"
+                  >
+                    Limpar Pintura
+                  </button>
+                )}
               </div>
 
-              {paintMode === 'face_bucket' ? (
-                <div className="flex items-center justify-between gap-2 text-[11px] text-[#9aa3b2]">
-                  <span>Clique diretamente em qualquer superfície da peça 3D para pintar com Canal {paintSlot + 1}.</span>
-                  {selectedModel.faceSlotMap && (
-                    <button
-                      onClick={() => onUpdateModel(selectedModel.id, { faceSlotMap: undefined })}
-                      className="px-2 py-0.5 rounded bg-[#2a2f3a] text-[#f87171] text-[10px] shrink-0 cursor-pointer"
-                    >
-                      Limpar Faces
-                    </button>
-                  )}
+              {paintMode === 'sphere_brush' && (
+                <div className="flex items-center gap-3 text-[11px] text-[#9aa3b2]">
+                  <span className="shrink-0">Raio do Pincel: <strong className="text-[#34d399] font-mono-num">{brushRadiusMm} mm</strong></span>
+                  <input
+                    type="range"
+                    min={1.5}
+                    max={20}
+                    step={0.5}
+                    value={brushRadiusMm}
+                    onChange={(e) => setBrushRadiusMm(Number(e.target.value))}
+                    className="flex-1 accent-[#00b36b]"
+                  />
+                  <span className="text-[10px] shrink-0">Clique no 3D p/ retocar</span>
                 </div>
-              ) : (
+              )}
+
+              {paintMode === 'region_fill' && (
+                <div className="text-[11px] text-[#9aa3b2]">
+                  Clique em qualquer parte segmentada pela IA no modelo 3D para repintar a parte inteira com o Canal {paintSlot + 1}.
+                </div>
+              )}
+
+              {paintMode === 'face_bucket' && (
+                <div className="text-[11px] text-[#9aa3b2]">
+                  Clique em qualquer superfície plana da peça 3D para preencher faces coplanares com Canal {paintSlot + 1}.
+                </div>
+              )}
+
+              {paintMode === 'height_band' && (
                 <div className="flex items-center gap-2">
                   <label className="flex items-center gap-1 text-[11px] text-[#9aa3b2]">
                     Z mín:
@@ -1116,6 +1261,9 @@ export function Viewport3D({
           )}
         </div>
       )}
+
+      {/* Optional Overlay Panel (e.g. Auto-Segmenter Studio) */}
+      {children}
 
       {/* Camera View Controls (Bottom Left) */}
       <div className="absolute bottom-3 left-3 flex items-center gap-2 z-10">

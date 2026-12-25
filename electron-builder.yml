@@ -12,6 +12,12 @@ extraResources:
     to: orca-engine
     filter:
       - "**/*"
+  - from: ai-segmenter
+    to: ai-segmenter
+    filter:
+      - "**/*"
+      - "!.venv/**"
+      - "!__pycache__/**"
 asar: true
 win:
   target:

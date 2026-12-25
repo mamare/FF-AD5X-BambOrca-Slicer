@@ -1,5 +1,7 @@
 import JSZip from 'jszip';
 import * as THREE from 'three';
+import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { CalibrationMeta, CalibrationType, ColorHeightBand, SceneModel } from '../types/slicer';
 
 function mergeBufferGeometries(geometries: THREE.BufferGeometry[]): THREE.BufferGeometry {
@@ -197,6 +199,312 @@ export async function parse3MF(buffer: ArrayBuffer): Promise<THREE.BufferGeometr
   return geo;
 }
 
+function sampleTextureImageData(texture: THREE.Texture | null | undefined): ImageData | null {
+  if (!texture || !texture.image) return null;
+  const img = texture.image as HTMLImageElement | HTMLCanvasElement | ImageBitmap | { width?: number; height?: number };
+  const w = Math.min(1024, Math.max(1, img.width || 0));
+  const h = Math.min(1024, Math.max(1, img.height || 0));
+  if (!w || !h) return null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(img as CanvasImageSource, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Parses binary `.glb` or JSON `.gltf` (e.g. Hunyuan3D / Tripo / Blender figurines),
+ * converts Y-up to printer Z-up, auto-scales meter-unit assets into printable mm,
+ * and samples exact per-triangle RGB colors from embedded PBR textures or vertex colors.
+ */
+export async function parseGLB(buffer: ArrayBuffer): Promise<{
+  geometry: THREE.BufferGeometry;
+  triangleColorsRgb?: Uint8Array;
+}> {
+  const loader = new GLTFLoader();
+  const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+    loader.parse(
+      buffer,
+      '',
+      (result) => resolve(result),
+      (err) => reject(err instanceof Error ? err : new Error(String(err)))
+    );
+  });
+
+  gltf.scene.updateMatrixWorld(true);
+  const yUpToZUp = new THREE.Matrix4().makeRotationX(Math.PI / 2);
+
+  const positionChunks: Float32Array[] = [];
+  const rgbChunks: Uint8Array[] = [];
+  let hasAnyColorInfo = false;
+
+  const v = new THREE.Vector3();
+  const tmpColor = new THREE.Color();
+
+  gltf.scene.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh) || !obj.geometry) return;
+    const rawGeo = obj.geometry as THREE.BufferGeometry;
+    const nonIdx = rawGeo.index ? rawGeo.toNonIndexed() : rawGeo.clone();
+    const posAttr = nonIdx.attributes.position;
+    if (!posAttr || posAttr.count < 3) {
+      nonIdx.dispose();
+      return;
+    }
+
+    const triCount = Math.floor(posAttr.count / 3);
+    const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+    const stdMat = mat as THREE.MeshStandardMaterial | THREE.MeshBasicMaterial | undefined;
+    const texData = sampleTextureImageData(stdMat?.map);
+    const uvAttr = nonIdx.attributes.uv;
+    const colorAttr = nonIdx.attributes.color;
+    const baseColor = stdMat && 'color' in stdMat && stdMat.color ? stdMat.color.clone() : new THREE.Color('#cbd5e1');
+    const flipY = stdMat?.map ? stdMat.map.flipY : false;
+
+    if (texData || colorAttr || (stdMat && 'color' in stdMat)) {
+      hasAnyColorInfo = true;
+    }
+
+    const bakedMatrix = new THREE.Matrix4().multiplyMatrices(yUpToZUp, obj.matrixWorld);
+    const posOut = new Float32Array(triCount * 9);
+    const rgbOut = new Uint8Array(triCount * 3);
+
+    for (let t = 0; t < triCount; t++) {
+      const i0 = t * 3;
+      for (let k = 0; k < 3; k++) {
+        v.fromBufferAttribute(posAttr, i0 + k).applyMatrix4(bakedMatrix);
+        const dst = (i0 + k) * 3;
+        posOut[dst] = v.x;
+        posOut[dst + 1] = v.y;
+        posOut[dst + 2] = v.z;
+      }
+
+      let r = Math.round(baseColor.r * 255);
+      let g = Math.round(baseColor.g * 255);
+      let b = Math.round(baseColor.b * 255);
+
+      if (texData && uvAttr) {
+        const u = (uvAttr.getX(i0) + uvAttr.getX(i0 + 1) + uvAttr.getX(i0 + 2)) / 3;
+        const vCoord = (uvAttr.getY(i0) + uvAttr.getY(i0 + 1) + uvAttr.getY(i0 + 2)) / 3;
+        const uu = ((u % 1) + 1) % 1;
+        const vvRaw = ((vCoord % 1) + 1) % 1;
+        const vv = flipY ? 1 - vvRaw : vvRaw;
+        const px = Math.min(texData.width - 1, Math.max(0, Math.floor(uu * texData.width)));
+        const py = Math.min(texData.height - 1, Math.max(0, Math.floor(vv * texData.height)));
+        const idx = (py * texData.width + px) * 4;
+        r = texData.data[idx];
+        g = texData.data[idx + 1];
+        b = texData.data[idx + 2];
+      } else if (colorAttr) {
+        const cr = (colorAttr.getX(i0) + colorAttr.getX(i0 + 1) + colorAttr.getX(i0 + 2)) / 3;
+        const cg = (colorAttr.getY(i0) + colorAttr.getY(i0 + 1) + colorAttr.getY(i0 + 2)) / 3;
+        const cb = (colorAttr.getZ(i0) + colorAttr.getZ(i0 + 1) + colorAttr.getZ(i0 + 2)) / 3;
+        tmpColor.setRGB(cr, cg, cb).convertLinearToSRGB();
+        r = Math.round(Math.min(1, Math.max(0, tmpColor.r)) * 255);
+        g = Math.round(Math.min(1, Math.max(0, tmpColor.g)) * 255);
+        b = Math.round(Math.min(1, Math.max(0, tmpColor.b)) * 255);
+      } else {
+        tmpColor.copy(baseColor).convertLinearToSRGB();
+        r = Math.round(Math.min(1, Math.max(0, tmpColor.r)) * 255);
+        g = Math.round(Math.min(1, Math.max(0, tmpColor.g)) * 255);
+        b = Math.round(Math.min(1, Math.max(0, tmpColor.b)) * 255);
+      }
+
+      rgbOut[t * 3] = r;
+      rgbOut[t * 3 + 1] = g;
+      rgbOut[t * 3 + 2] = b;
+    }
+
+    positionChunks.push(posOut);
+    rgbChunks.push(rgbOut);
+    nonIdx.dispose();
+  });
+
+  if (positionChunks.length === 0) {
+    throw new Error('Nenhuma malha 3D encontrada dentro do arquivo .glb/.gltf.');
+  }
+
+  const totalFloats = positionChunks.reduce((acc, a) => acc + a.length, 0);
+  const totalRgb = rgbChunks.reduce((acc, a) => acc + a.length, 0);
+  const mergedPos = new Float32Array(totalFloats);
+  const mergedRgb = new Uint8Array(totalRgb);
+
+  let pOff = 0;
+  for (const chunk of positionChunks) {
+    mergedPos.set(chunk, pOff);
+    pOff += chunk.length;
+  }
+  let cOff = 0;
+  for (const chunk of rgbChunks) {
+    mergedRgb.set(chunk, cOff);
+    cOff += chunk.length;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(mergedPos, 3));
+  geo.computeBoundingBox();
+
+  // Auto-scale meter-unit GLB models (Hunyuan3D / Blender exports are often 0.2..2.0 meters)
+  if (geo.boundingBox) {
+    const size = new THREE.Vector3();
+    geo.boundingBox.getSize(size);
+    const maxDim = Math.max(size.x, size.y, size.z);
+    if (maxDim > 0 && maxDim < 12) {
+      const targetMm = 120; // Ideal 120mm figurine height for AD5X 220x220x220 bed
+      const s = targetMm / maxDim;
+      geo.scale(s, s, s);
+    } else if (maxDim > 215) {
+      const s = 180 / maxDim;
+      geo.scale(s, s, s);
+    }
+  }
+
+  return {
+    geometry: geo,
+    triangleColorsRgb: hasAnyColorInfo ? mergedRgb : undefined,
+  };
+}
+
+/**
+ * Parses `.fbx` models (e.g. Blender/Mixamo/Hunyuan figurines), converts Y-up to printer Z-up,
+ * auto-scales into printable mm, and extracts per-triangle RGB from textures, vertex colors, or materials.
+ */
+export function parseFBX(buffer: ArrayBuffer): {
+  geometry: THREE.BufferGeometry;
+  triangleColorsRgb?: Uint8Array;
+} {
+  const loader = new FBXLoader();
+  const group = loader.parse(buffer, '');
+  group.updateMatrixWorld(true);
+  const yUpToZUp = new THREE.Matrix4().makeRotationX(Math.PI / 2);
+
+  const positionChunks: Float32Array[] = [];
+  const rgbChunks: Uint8Array[] = [];
+  let hasAnyColorInfo = false;
+  const v = new THREE.Vector3();
+  const tmpColor = new THREE.Color();
+
+  group.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh) || !obj.geometry) return;
+    const rawGeo = obj.geometry as THREE.BufferGeometry;
+    const nonIdx = rawGeo.index ? rawGeo.toNonIndexed() : rawGeo.clone();
+    const posAttr = nonIdx.attributes.position;
+    if (!posAttr || posAttr.count < 3) {
+      nonIdx.dispose();
+      return;
+    }
+
+    const triCount = Math.floor(posAttr.count / 3);
+    const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+    const stdMat = mat as THREE.MeshStandardMaterial | THREE.MeshPhongMaterial | undefined;
+    const texData = sampleTextureImageData(stdMat?.map);
+    const uvAttr = nonIdx.attributes.uv;
+    const colorAttr = nonIdx.attributes.color;
+    const baseColor =
+      stdMat && 'color' in stdMat && stdMat.color ? stdMat.color.clone() : new THREE.Color('#cbd5e1');
+
+    if (texData || colorAttr || (stdMat && 'color' in stdMat)) {
+      hasAnyColorInfo = true;
+    }
+
+    const bakedMatrix = new THREE.Matrix4().multiplyMatrices(yUpToZUp, obj.matrixWorld);
+    const posOut = new Float32Array(triCount * 9);
+    const rgbOut = new Uint8Array(triCount * 3);
+
+    for (let t = 0; t < triCount; t++) {
+      const i0 = t * 3;
+      for (let k = 0; k < 3; k++) {
+        v.fromBufferAttribute(posAttr, i0 + k).applyMatrix4(bakedMatrix);
+        const dst = (i0 + k) * 3;
+        posOut[dst] = v.x;
+        posOut[dst + 1] = v.y;
+        posOut[dst + 2] = v.z;
+      }
+
+      let r = 203;
+      let g = 213;
+      let b = 225;
+      if (texData && uvAttr) {
+        const u = (uvAttr.getX(i0) + uvAttr.getX(i0 + 1) + uvAttr.getX(i0 + 2)) / 3;
+        const vCoord = (uvAttr.getY(i0) + uvAttr.getY(i0 + 1) + uvAttr.getY(i0 + 2)) / 3;
+        const uu = ((u % 1) + 1) % 1;
+        const vv = 1 - (((vCoord % 1) + 1) % 1);
+        const px = Math.min(texData.width - 1, Math.max(0, Math.floor(uu * texData.width)));
+        const py = Math.min(texData.height - 1, Math.max(0, Math.floor(vv * texData.height)));
+        const idx = (py * texData.width + px) * 4;
+        r = texData.data[idx];
+        g = texData.data[idx + 1];
+        b = texData.data[idx + 2];
+      } else if (colorAttr) {
+        const cr = (colorAttr.getX(i0) + colorAttr.getX(i0 + 1) + colorAttr.getX(i0 + 2)) / 3;
+        const cg = (colorAttr.getY(i0) + colorAttr.getY(i0 + 1) + colorAttr.getY(i0 + 2)) / 3;
+        const cb = (colorAttr.getZ(i0) + colorAttr.getZ(i0 + 1) + colorAttr.getZ(i0 + 2)) / 3;
+        tmpColor.setRGB(cr, cg, cb).convertLinearToSRGB();
+        r = Math.round(Math.min(1, Math.max(0, tmpColor.r)) * 255);
+        g = Math.round(Math.min(1, Math.max(0, tmpColor.g)) * 255);
+        b = Math.round(Math.min(1, Math.max(0, tmpColor.b)) * 255);
+      } else {
+        tmpColor.copy(baseColor).convertLinearToSRGB();
+        r = Math.round(Math.min(1, Math.max(0, tmpColor.r)) * 255);
+        g = Math.round(Math.min(1, Math.max(0, tmpColor.g)) * 255);
+        b = Math.round(Math.min(1, Math.max(0, tmpColor.b)) * 255);
+      }
+
+      rgbOut[t * 3] = r;
+      rgbOut[t * 3 + 1] = g;
+      rgbOut[t * 3 + 2] = b;
+    }
+
+    positionChunks.push(posOut);
+    rgbChunks.push(rgbOut);
+    nonIdx.dispose();
+  });
+
+  if (positionChunks.length === 0) {
+    throw new Error('Nenhuma malha 3D encontrada dentro do arquivo .fbx.');
+  }
+
+  const mergedPos = new Float32Array(positionChunks.reduce((acc, a) => acc + a.length, 0));
+  const mergedRgb = new Uint8Array(rgbChunks.reduce((acc, a) => acc + a.length, 0));
+  let pOff = 0;
+  for (const chunk of positionChunks) {
+    mergedPos.set(chunk, pOff);
+    pOff += chunk.length;
+  }
+  let cOff = 0;
+  for (const chunk of rgbChunks) {
+    mergedRgb.set(chunk, cOff);
+    cOff += chunk.length;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(mergedPos, 3));
+  geo.computeBoundingBox();
+
+  if (geo.boundingBox) {
+    const size = new THREE.Vector3();
+    geo.boundingBox.getSize(size);
+    const maxDim = Math.max(size.x, size.y, size.z);
+    if (maxDim > 0 && maxDim < 12) {
+      const s = 120 / maxDim;
+      geo.scale(s, s, s);
+    } else if (maxDim > 215) {
+      const s = 180 / maxDim;
+      geo.scale(s, s, s);
+    }
+  }
+
+  return {
+    geometry: geo,
+    triangleColorsRgb: hasAnyColorInfo ? mergedRgb : undefined,
+  };
+}
+
 export async function loadModelFromBuffer(
   fileName: string,
   buffer: ArrayBuffer,
@@ -204,14 +512,24 @@ export async function loadModelFromBuffer(
 ): Promise<SceneModel> {
   const lower = fileName.toLowerCase();
   let rawGeo: THREE.BufferGeometry;
+  let triangleColorsRgb: Uint8Array | undefined;
+
   if (lower.endsWith('.stl')) {
     rawGeo = parseSTL(buffer);
   } else if (lower.endsWith('.obj')) {
     rawGeo = parseOBJ(new TextDecoder().decode(buffer));
   } else if (lower.endsWith('.3mf')) {
     rawGeo = await parse3MF(buffer);
+  } else if (lower.endsWith('.glb') || lower.endsWith('.gltf')) {
+    const parsed = await parseGLB(buffer);
+    rawGeo = parsed.geometry;
+    triangleColorsRgb = parsed.triangleColorsRgb;
+  } else if (lower.endsWith('.fbx')) {
+    const parsed = parseFBX(buffer);
+    rawGeo = parsed.geometry;
+    triangleColorsRgb = parsed.triangleColorsRgb;
   } else {
-    throw new Error('Formato não suportado. Use .stl, .obj ou .3mf.');
+    throw new Error('Formato não suportado. Use .stl, .obj, .3mf, .glb, .gltf ou .fbx.');
   }
 
   const { geometry, dimensions, triangleCount } = normalizeToPrinterZUp(rawGeo);
@@ -219,13 +537,14 @@ export async function loadModelFromBuffer(
 
   return {
     id: `model_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-    name: fileName.replace(/\.(stl|obj|3mf)$/i, ''),
+    name: fileName.replace(/\.(stl|obj|3mf|glb|gltf|fbx)$/i, ''),
     geometry,
     position: [0, 0, 0],
     rotation: [0, 0, 0],
     scale: [1, 1, 1],
     slotIndex,
     colorBands: [],
+    triangleColorsRgb,
     visible: true,
     dimensions,
     triangleCount,

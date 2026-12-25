@@ -110,6 +110,32 @@ export interface ElectronBridgeAPI {
   ) => Promise<{ ok: boolean; reply?: string; error?: string }>;
   startRtspCamera: (rtspUrl: string) => Promise<{ ok: boolean; mjpegUrl?: string; error?: string }>;
   stopRtspCamera: () => Promise<boolean>;
+  checkAiSegmenterHealth: (endpointUrl: string, apiKey?: string) => Promise<{
+    online: boolean;
+    gpuName: string;
+    vramTotalGb: number;
+    vramFreeGb: number;
+    activeBackend: string;
+    availableBackends: string[];
+    error?: string;
+  }>;
+  runAiMeshSegmentation: (payload: {
+    endpointUrl: string;
+    apiKey?: string;
+    modelBytes: Uint8Array;
+    fileName: string;
+    numParts: number;
+    numIfsColors: number;
+    backend: string;
+  }) => Promise<{
+    ok: boolean;
+    backendUsed?: string;
+    elapsedMs?: number;
+    regions?: unknown[];
+    faceSlotMap?: Record<number, 0 | 1 | 2 | 3>;
+    error?: string;
+  }>;
+  openAiSegmenterFolder: () => Promise<{ ok: boolean; folderPath: string; error?: string }>;
 }
 
 const api: ElectronBridgeAPI = {
@@ -142,6 +168,9 @@ const api: ElectronBridgeAPI = {
   chatLocalLlm: (config, messages) => ipcRenderer.invoke('agent:chat', config, messages),
   startRtspCamera: (rtspUrl) => ipcRenderer.invoke('camera:start-rtsp', rtspUrl),
   stopRtspCamera: () => ipcRenderer.invoke('camera:stop-rtsp'),
+  checkAiSegmenterHealth: (endpointUrl, apiKey) => ipcRenderer.invoke('aiSeg:health', endpointUrl, apiKey),
+  runAiMeshSegmentation: (payload) => ipcRenderer.invoke('aiSeg:segment', payload),
+  openAiSegmenterFolder: () => ipcRenderer.invoke('aiSeg:open-folder'),
 };
 
 contextBridge.exposeInMainWorld('electronAPI', api);

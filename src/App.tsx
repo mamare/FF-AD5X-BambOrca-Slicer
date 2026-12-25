@@ -1,6 +1,7 @@
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AgentCopilotDrawer } from './components/AgentCopilotDrawer';
+import { AutoSegmentPanel } from './components/AutoSegmentPanel';
 import { CalibrationStudio } from './components/CalibrationStudio';
 import { DevicePanel } from './components/DevicePanel';
 import { FlushMatrixModal } from './components/FlushMatrixModal';
@@ -26,11 +27,13 @@ import { parseOrcaGcodeToSliceResult } from './engine/gcodeParser';
 import { createCalibrationModel, createSampleModel, loadModelFromBuffer } from './engine/meshLoader';
 import { slicePlate } from './engine/slicerEngine';
 import { autoArrangeModels, cutModelAtHeight, exportModelsToBinarySTL } from './engine/stlExporter';
+import { exportModelsToMulticolor3MF, plateHasMulticolorPainting } from './engine/threeMfExporter';
 import type {
   AD5XTelemetry,
   AgentAction,
   AgentMessage,
   AgentProviderSettings,
+  AiSegmenterSettings,
   AppTab,
   BuildPlateType,
   CalibrationType,
@@ -95,6 +98,13 @@ export default function App() {
   const [previewLayer, setPreviewLayer] = useState(1);
   const [previewColorMode, setPreviewColorMode] = useState<PreviewColorMode>('filament');
   const [flushModalOpen, setFlushModalOpen] = useState(false);
+  const [autoSegmentOpen, setAutoSegmentOpen] = useState(false);
+  const [colorViewMode, setColorViewMode] = useState<'real_colors' | 'ifs_slots'>('real_colors');
+  const [aiSegmenterSettings, setAiSegmenterSettings] = useState<AiSegmenterSettings>({
+    endpointUrl: 'http://127.0.0.1:8765',
+    apiKey: '',
+    backend: 'auto',
+  });
 
   // Device LAN & Telemetry State
   const [connection, setConnection] = useState<PrinterConnectionSettings>({
@@ -147,7 +157,7 @@ export default function App() {
       timestamp: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }),
       source: 'builtin_expert',
       content:
-        'Olá! Sou seu **Agente Copiloto AD5X Open-Source**.\n\nCarreguei um modelo de demonstração **4 Cores IFS** na mesa 220×220 mm da Flashforge AD5X. Clique em **Fatiar Mesa** para ver a simulação por camadas, a economia Anti-Desperdício e os caminhos 3D — ou conecte sua **Webcam / Microscópio USB / Câmera 360°** na aba Dispositivo para inspeção visual por IA!',
+        'Olá! Sou seu **Agente Copiloto AD5X Open-Source**.\n\nCarreguei um modelo de demonstração **4 Cores IFS** na mesa 220×220 mm da Flashforge AD5X. Você também pode importar **`.glb` / `.fbx` / `.obj` / `.stl`** e clicar em **Segmentar IA** para gerar **Cor de Vértices por foto**, dividir em **Multi-Partes Multicores** (sem limite de 4 cores!) e fatiar com o **Motor Orca C++ embutido**!',
       actions: [
         {
           id: 'welcome_antipoop',
@@ -180,6 +190,7 @@ export default function App() {
           ? await window.electronAPI.loadLocalStore<{
               connection?: PrinterConnectionSettings;
               agentProvider?: AgentProviderSettings;
+              aiSegmenterSettings?: AiSegmenterSettings;
               firmwareMode?: FirmwareMode;
               slots?: IfsSlot[];
             }>('ad5x_settings_v1')
@@ -187,6 +198,7 @@ export default function App() {
         if (active && saved) {
           if (saved.connection) setConnection((c) => ({ ...c, ...saved.connection }));
           if (saved.agentProvider) setAgentProvider((p) => ({ ...p, ...saved.agentProvider }));
+          if (saved.aiSegmenterSettings) setAiSegmenterSettings((a) => ({ ...a, ...saved.aiSegmenterSettings }));
           if (saved.firmwareMode) setFirmwareMode(saved.firmwareMode);
           if (Array.isArray(saved.slots) && saved.slots.length === 4) setSlots(saved.slots);
         }
@@ -202,10 +214,10 @@ export default function App() {
     };
   }, []);
 
-  // Save settings automatically whenever user edits connection, Ollama model, firmware, or IFS slots
+  // Save settings automatically whenever user edits connection, Ollama model, AI worker, firmware, or IFS slots
   useEffect(() => {
     if (!storeHydrated) return;
-    const payload = { connection, agentProvider, firmwareMode, slots };
+    const payload = { connection, agentProvider, aiSegmenterSettings, firmwareMode, slots };
     if (window.electronAPI?.saveLocalStore) {
       void window.electronAPI.saveLocalStore('ad5x_settings_v1', payload);
     } else {
@@ -215,7 +227,7 @@ export default function App() {
         // ignore quota errors
       }
     }
-  }, [storeHydrated, connection, agentProvider, firmwareMode, slots]);
+  }, [storeHydrated, connection, agentProvider, aiSegmenterSettings, firmwareMode, slots]);
 
   // Auto-detect embedded autonomous OrcaSlicer C++ engine on startup (or custom path)
   const refreshOrcaEngine = useCallback(async (customPath?: string) => {
@@ -392,7 +404,7 @@ export default function App() {
     async (files: FileList) => {
       const imported: SceneModel[] = [];
       for (const file of Array.from(files)) {
-        if (!/\.(stl|obj|3mf)$/i.test(file.name)) continue;
+        if (!/\.(stl|obj|3mf|glb|gltf|fbx)$/i.test(file.name)) continue;
         try {
           const buf = await file.arrayBuffer();
           const model = await loadModelFromBuffer(file.name, buf, 0);
@@ -411,6 +423,34 @@ export default function App() {
             : `${imported.length} modelos importados e organizados na mesa AD5X.`
         );
       }
+    },
+    [showToast]
+  );
+
+  const handleExtractMultipart = useCallback(
+    (sourceModelId: string, newParts: SceneModel[], modeLabel: string) => {
+      setModels((prev) => {
+        const filtered = prev.filter((m) => m.id !== sourceModelId);
+        return [...filtered, ...newParts];
+      });
+      if (newParts[0]) setSelectedModelId(newParts[0].id);
+      setSliceResult(null);
+      showToast(`${newParts.length} peças criadas (${modeLabel}) e organizadas na mesa AD5X!`);
+    },
+    [showToast]
+  );
+
+  const handleSyncPlateColorsToIfs = useCallback(
+    (colorsHex: string[]) => {
+      setSlots((prev) =>
+        prev.map((slot, idx) =>
+          colorsHex[idx]
+            ? { ...slot, colorHex: colorsHex[idx], name: `Canal ${slot.slotId} (${colorsHex[idx]})` }
+            : slot
+        )
+      );
+      setColorViewMode('ifs_slots');
+      showToast(`${Math.min(4, colorsHex.length)} cores da mesa sincronizadas nos Canais IFS C1–C4!`);
     },
     [showToast]
   );
@@ -515,7 +555,12 @@ export default function App() {
         let usedOrcaCpp = false;
 
         if (shouldUseOrcaCpp && window.electronAPI?.sliceWithOrcaCli) {
-          const stlBytes = exportModelsToBinarySTL(visibleModels);
+          const isMulticolor = plateHasMulticolorPainting(visibleModels);
+          const modelBytes = isMulticolor
+            ? await exportModelsToMulticolor3MF(visibleModels, slots)
+            : exportModelsToBinarySTL(visibleModels);
+          const modelFileName = isMulticolor ? 'bamborca_plate.3mf' : 'bamborca_plate.stl';
+
           const profileFiles = buildRealOrcaCliProfileFiles({
             nozzleSize,
             plateType,
@@ -526,8 +571,8 @@ export default function App() {
           });
           const orcaRes = await window.electronAPI.sliceWithOrcaCli({
             executablePath: orcaEngine.executablePath,
-            modelBytes: stlBytes,
-            modelFileName: 'bamborca_plate.stl',
+            modelBytes,
+            modelFileName,
             machineJson: profileFiles.machineJson,
             processJson: profileFiles.processJson,
             filamentJsons: profileFiles.filamentJsons,
@@ -1115,7 +1160,7 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
       <input
         ref={fileInputRef}
         type="file"
-        accept=".stl,.obj,.3mf"
+        accept=".stl,.obj,.3mf,.glb,.gltf,.fbx"
         onChange={handleBrowserFileChange}
         className="hidden"
       />
@@ -1185,7 +1230,25 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
               onPreviewLayerChange={setPreviewLayer}
               previewColorMode={previewColorMode}
               onPreviewColorModeChange={setPreviewColorMode}
-            />
+              colorViewMode={colorViewMode}
+              autoSegmentOpen={autoSegmentOpen}
+              onToggleAutoSegment={() => setAutoSegmentOpen((o) => !o)}
+            >
+              <AutoSegmentPanel
+                open={autoSegmentOpen}
+                onClose={() => setAutoSegmentOpen(false)}
+                model={models.find((m) => m.id === selectedModelId) ?? models[0] ?? null}
+                slots={slots}
+                colorViewMode={colorViewMode}
+                onColorViewModeChange={setColorViewMode}
+                aiSettings={aiSegmenterSettings}
+                onUpdateAiSettings={(patch) => setAiSegmenterSettings((prev) => ({ ...prev, ...patch }))}
+                onUpdateModel={handleUpdateModel}
+                onExtractMultipart={handleExtractMultipart}
+                onSyncPlateColorsToIfs={handleSyncPlateColorsToIfs}
+                onToast={showToast}
+              />
+            </Viewport3D>
           </>
         )}
 

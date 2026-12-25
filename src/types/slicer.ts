@@ -164,6 +164,41 @@ export interface CalibrationMeta {
   label: string;
 }
 
+export interface SegmentedRegion {
+  id: number;
+  label: string;
+  triangleIndices: number[];
+  areaPercent: number;
+  centerZ: number;
+  colorHex: string; // Unlimited real color (from GLB texture or palette)
+  plateGroup: number; // 1-indexed build plate / multipart assembly group (<= 4 colors per plate)
+  assignedSlot: 0 | 1 | 2 | 3; // IFS slot C1..C4 inside its plate group
+}
+
+export type SegmentationMethod =
+  | 'glb_texture_colors'
+  | 'smart_parts'
+  | 'relief_emboss'
+  | 'height_zones'
+  | 'neural_gpu';
+export type AiSegmenterBackend = 'auto' | 'hunyuan_p3sam' | 'partfield' | 'spectral_cuda';
+
+export interface AiSegmenterHealth {
+  online: boolean;
+  gpuName: string;
+  vramTotalGb: number;
+  vramFreeGb: number;
+  activeBackend: string;
+  availableBackends: string[];
+  error?: string;
+}
+
+export interface AiSegmenterSettings {
+  endpointUrl: string; // e.g. http://127.0.0.1:8765 (RTX 3060 local) or cloud URL
+  apiKey: string;
+  backend: AiSegmenterBackend;
+}
+
 export interface SceneModel {
   id: string;
   name: string;
@@ -174,6 +209,9 @@ export interface SceneModel {
   slotIndex: 0 | 1 | 2 | 3;
   colorBands: ColorHeightBand[];
   faceSlotMap?: Record<number, 0 | 1 | 2 | 3>; // Per-triangle 3D painted IFS channel
+  triangleColorsRgb?: Uint8Array; // Original per-triangle RGB (len = triCount * 3) sampled from GLB/GLTF textures
+  segmentedRegions?: SegmentedRegion[]; // Semantic / geometric / texture parts (unlimited colors & multipart groups)
+  plateGroup?: number; // Optional build-plate index when split into multipart assembly
   visible: boolean;
   isCalibration?: boolean;
   calibrationMeta?: CalibrationMeta;
@@ -435,6 +473,24 @@ export interface ElectronBridgeAPI {
   ) => Promise<{ ok: boolean; reply?: string; error?: string }>;
   startRtspCamera: (rtspUrl: string) => Promise<{ ok: boolean; mjpegUrl?: string; error?: string }>;
   stopRtspCamera: () => Promise<boolean>;
+  checkAiSegmenterHealth: (endpointUrl: string, apiKey?: string) => Promise<AiSegmenterHealth>;
+  runAiMeshSegmentation: (payload: {
+    endpointUrl: string;
+    apiKey?: string;
+    modelBytes: Uint8Array;
+    fileName: string;
+    numParts: number;
+    numIfsColors: number;
+    backend: AiSegmenterBackend;
+  }) => Promise<{
+    ok: boolean;
+    backendUsed?: string;
+    elapsedMs?: number;
+    regions?: SegmentedRegion[];
+    faceSlotMap?: Record<number, 0 | 1 | 2 | 3>;
+    error?: string;
+  }>;
+  openAiSegmenterFolder: () => Promise<{ ok: boolean; folderPath: string; error?: string }>;
 }
 
 declare global {
