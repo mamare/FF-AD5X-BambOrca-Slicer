@@ -45,7 +45,7 @@ function createWindow(): void {
     show: false,
     title: 'FF-AD5X BambOrca Slicer',
     webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
+      preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
