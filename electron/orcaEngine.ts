@@ -156,7 +156,8 @@ export async function sliceWithOrcaCli(options: OrcaSliceCliRequest): Promise<Or
     const processPath = path.join(tmpDir, 'ad5x_process.json');
     const dataDir = path.join(tmpDir, 'orca-data');
     const outDir = path.join(tmpDir, 'out');
-    const out3mfPath = path.join(outDir, 'plate_sliced.gcode.3mf');
+    const out3mfFileName = 'plate_sliced.gcode.3mf';
+    const out3mfPath = path.join(outDir, out3mfFileName);
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(outDir, { recursive: true });
 
@@ -186,7 +187,7 @@ export async function sliceWithOrcaCli(options: OrcaSliceCliRequest): Promise<Or
       '--outputdir',
       outDir,
       '--export-3mf',
-      out3mfPath,
+      out3mfFileName,
       modelPath,
     ];
 

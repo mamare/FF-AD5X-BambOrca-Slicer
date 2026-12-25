@@ -775,11 +775,21 @@ export function buildRealOrcaCliProfileFiles(options: {
     wall_sequence: process.wallOrder === 'inner/outer' ? 'inner wall/outer wall' : process.wallOrder === 'outer/inner' ? 'outer wall/inner wall' : 'inner-outer-inner wall',
     precise_outer_wall: process.preciseWall ? '1' : '0',
     seam_position: process.seamPosition,
-    seam_slope_type: process.seamScarf,
+    seam_slope_type:
+      process.seamScarf === 'contour'
+        ? 'external'
+        : process.seamScarf === 'contour_and_hole'
+          ? 'all'
+          : 'none',
     elefant_foot_compensation: String(process.elephantFootCompensation),
     xy_contour_compensation: String(process.xyContourCompensation),
     xy_hole_compensation: String(process.xyHoleCompensation),
-    ironing_type: process.ironingType,
+    ironing_type:
+      process.ironingType === 'no_ironing'
+        ? 'no ironing'
+        : process.ironingType === 'all_solid'
+          ? 'solid'
+          : 'top',
     wall_loops: String(process.wallLoops),
     top_shell_layers: String(process.topShellLayers),
     bottom_shell_layers: String(process.bottomShellLayers),

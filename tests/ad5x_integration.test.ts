@@ -327,15 +327,20 @@ describe('AD5X Hardware Protocols & Orca CLI Integration Suite', () => {
 set -e
 printf "%s\\n" "$@" > "${argsLog}"
 OUT_3MF=""
+OUT_DIR=""
 MODEL_PATH=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --export-3mf) OUT_3MF="$2"; shift 2 ;;
-    --datadir|--slice|--curr-bed-type|--load-settings|--load-filaments|--filament-colour|--outputdir) shift 2 ;;
+    --outputdir) OUT_DIR="$2"; shift 2 ;;
+    --datadir|--slice|--curr-bed-type|--load-settings|--load-filaments|--filament-colour) shift 2 ;;
     --allow-newer-file) shift ;;
     *) MODEL_PATH="$1"; shift ;;
   esac
 done
+if [[ "$OUT_3MF" != /* && -n "$OUT_DIR" ]]; then
+  OUT_3MF="$OUT_DIR/$OUT_3MF"
+fi
 bun -e "
 import fs from 'fs';
 import JSZip from 'jszip';
