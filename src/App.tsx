@@ -1,7 +1,7 @@
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AgentCopilotDrawer } from './components/AgentCopilotDrawer';
-import { AutoSegmentPanel } from './components/AutoSegmentPanel';
+import { AutoSegmentPanel, type ExtractMultipartOptions } from './components/AutoSegmentPanel';
 import { CalibrationStudio } from './components/CalibrationStudio';
 import { DevicePanel } from './components/DevicePanel';
 import { FlushMatrixModal } from './components/FlushMatrixModal';
@@ -25,6 +25,7 @@ import {
 import { buildAD5XGcode3mf, triggerDesktopOrBrowserDownload } from './engine/export3mf';
 import { parseOrcaGcodeToSliceResult } from './engine/gcodeParser';
 import { createCalibrationModel, createSampleModel, loadModelFromBuffer } from './engine/meshLoader';
+import { analyzeModelColors, autoSegmentMesh } from './engine/meshSegmenter';
 import { slicePlate } from './engine/slicerEngine';
 import { autoArrangeModels, cutModelAtHeight, exportModelsToBinarySTL } from './engine/stlExporter';
 import { exportModelsToMulticolor3MF, plateHasMulticolorPainting } from './engine/threeMfExporter';
@@ -48,6 +49,58 @@ import type {
   SceneModel,
   SliceResult,
 } from './types/slicer';
+
+function buildSyncedSlots(prevSlots: IfsSlot[], colorsHex: string[]): IfsSlot[] {
+  return prevSlots.map((slot, idx) =>
+    colorsHex[idx]
+      ? { ...slot, colorHex: colorsHex[idx], name: `Canal ${slot.slotId} (${colorsHex[idx]})` }
+      : slot
+  );
+}
+
+function prepareImportedModel(model: SceneModel, fileName: string): {
+  model: SceneModel;
+  openWizard: boolean;
+  autoSegmented: boolean;
+  colorCount: number;
+  plateCount: number;
+} {
+  const isColoredAsset = /\.(glb|gltf|fbx)$/i.test(fileName);
+  const colorInfo = analyzeModelColors(model.triangleColorsRgb);
+
+  if (colorInfo.hasMultipleColors && model.triangleCount <= 180000) {
+    const res = autoSegmentMesh(model, {
+      method: 'glb_texture_colors',
+      angleThresholdDeg: 32,
+      targetParts: colorInfo.estimatedColors,
+      maxColorsPerPlate: 4,
+      minimizeSwaps: true,
+    });
+    return {
+      model: {
+        ...model,
+        segmentedRegions: res.regions,
+        faceSlotMap: res.faceSlotMap,
+      },
+      openWizard: true,
+      autoSegmented: true,
+      colorCount: res.regions.length,
+      plateCount: res.plateSummary.length,
+    };
+  }
+
+  if (colorInfo.hasMultipleColors || isColoredAsset) {
+    return {
+      model,
+      openWizard: true,
+      autoSegmented: false,
+      colorCount: colorInfo.estimatedColors,
+      plateCount: 0,
+    };
+  }
+
+  return { model, openWizard: false, autoSegmented: false, colorCount: 0, plateCount: 0 };
+}
 
 const INITIAL_TELEMETRY: AD5XTelemetry = {
   online: true,
@@ -403,12 +456,17 @@ export default function App() {
   const handleDropFiles = useCallback(
     async (files: FileList) => {
       const imported: SceneModel[] = [];
+      let shouldOpenWizard = false;
+      let lastPrepared: ReturnType<typeof prepareImportedModel> | null = null;
       for (const file of Array.from(files)) {
         if (!/\.(stl|obj|3mf|glb|gltf|fbx)$/i.test(file.name)) continue;
         try {
           const buf = await file.arrayBuffer();
-          const model = await loadModelFromBuffer(file.name, buf, 0);
-          imported.push(model);
+          const rawModel = await loadModelFromBuffer(file.name, buf, 0);
+          const prepared = prepareImportedModel(rawModel, file.name);
+          imported.push(prepared.model);
+          lastPrepared = prepared;
+          if (prepared.openWizard) shouldOpenWizard = true;
         } catch (err) {
           showToast(err instanceof Error ? err.message : `Erro ao ler ${file.name}.`, 'err');
         }
@@ -417,38 +475,34 @@ export default function App() {
         setModels((prev) => autoArrangeModels([...prev, ...imported]));
         setSelectedModelId(imported[imported.length - 1].id);
         setActiveTab('prepare');
-        showToast(
-          imported.length === 1
-            ? `Modelo "${imported[0].name}" importado via Arrastar & Soltar.`
-            : `${imported.length} modelos importados e organizados na mesa AD5X.`
-        );
+        if (shouldOpenWizard) {
+          setColorViewMode('real_colors');
+          setAgentOpen(false);
+          setAutoSegmentOpen(true);
+        }
+        if (imported.length === 1 && lastPrepared?.autoSegmented) {
+          showToast(
+            `"${lastPrepared.model.name}" analisado: ${lastPrepared.colorCount} cores → ${lastPrepared.plateCount} ${
+              lastPrepared.plateCount === 1 ? 'mesa' : 'mesas'
+            } AD5X!`
+          );
+        } else if (imported.length === 1 && lastPrepared?.openWizard) {
+          showToast(`"${lastPrepared.model.name}" importado! Assistente Multicor aberto ao lado.`);
+        } else {
+          showToast(
+            imported.length === 1
+              ? `Modelo "${imported[0].name}" importado via Arrastar & Soltar.`
+              : `${imported.length} modelos importados e organizados na mesa AD5X.`
+          );
+        }
       }
-    },
-    [showToast]
-  );
-
-  const handleExtractMultipart = useCallback(
-    (sourceModelId: string, newParts: SceneModel[], modeLabel: string) => {
-      setModels((prev) => {
-        const filtered = prev.filter((m) => m.id !== sourceModelId);
-        return [...filtered, ...newParts];
-      });
-      if (newParts[0]) setSelectedModelId(newParts[0].id);
-      setSliceResult(null);
-      showToast(`${newParts.length} peças criadas (${modeLabel}) e organizadas na mesa AD5X!`);
     },
     [showToast]
   );
 
   const handleSyncPlateColorsToIfs = useCallback(
     (colorsHex: string[]) => {
-      setSlots((prev) =>
-        prev.map((slot, idx) =>
-          colorsHex[idx]
-            ? { ...slot, colorHex: colorsHex[idx], name: `Canal ${slot.slotId} (${colorsHex[idx]})` }
-            : slot
-        )
-      );
+      setSlots((prev) => buildSyncedSlots(prev, colorsHex));
       setColorViewMode('ifs_slots');
       showToast(`${Math.min(4, colorsHex.length)} cores da mesa sincronizadas nos Canais IFS C1–C4!`);
     },
@@ -460,11 +514,27 @@ export default function App() {
       const file = await window.electronAPI.openModelDialog();
       if (!file) return;
       try {
-        const model = await loadModelFromBuffer(file.name, new Uint8Array(file.buffer).buffer, 0);
-        setModels((prev) => [...prev, model]);
-        setSelectedModelId(model.id);
+        const rawModel = await loadModelFromBuffer(file.name, new Uint8Array(file.buffer).buffer, 0);
+        const prepared = prepareImportedModel(rawModel, file.name);
+        setModels((prev) => [...prev, prepared.model]);
+        setSelectedModelId(prepared.model.id);
         setActiveTab('prepare');
-        showToast(`Modelo "${model.name}" importado para a mesa 220×220 mm.`);
+        if (prepared.openWizard) {
+          setColorViewMode('real_colors');
+          setAgentOpen(false);
+          setAutoSegmentOpen(true);
+        }
+        if (prepared.autoSegmented) {
+          showToast(
+            `"${prepared.model.name}" analisado: ${prepared.colorCount} cores → ${prepared.plateCount} ${
+              prepared.plateCount === 1 ? 'mesa' : 'mesas'
+            } AD5X!`
+          );
+        } else if (prepared.openWizard) {
+          showToast(`"${prepared.model.name}" importado! Assistente Multicor aberto ao lado.`);
+        } else {
+          showToast(`Modelo "${prepared.model.name}" importado para a mesa 220×220 mm.`);
+        }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Erro ao importar modelo.', 'err');
       }
@@ -478,11 +548,27 @@ export default function App() {
     if (!file) return;
     try {
       const buf = await file.arrayBuffer();
-      const model = await loadModelFromBuffer(file.name, buf, 0);
-      setModels((prev) => [...prev, model]);
-      setSelectedModelId(model.id);
+      const rawModel = await loadModelFromBuffer(file.name, buf, 0);
+      const prepared = prepareImportedModel(rawModel, file.name);
+      setModels((prev) => [...prev, prepared.model]);
+      setSelectedModelId(prepared.model.id);
       setActiveTab('prepare');
-      showToast(`Modelo "${model.name}" importado para a mesa AD5X.`);
+      if (prepared.openWizard) {
+        setColorViewMode('real_colors');
+        setAgentOpen(false);
+        setAutoSegmentOpen(true);
+      }
+      if (prepared.autoSegmented) {
+        showToast(
+          `"${prepared.model.name}" analisado: ${prepared.colorCount} cores → ${prepared.plateCount} ${
+            prepared.plateCount === 1 ? 'mesa' : 'mesas'
+          } AD5X!`
+        );
+      } else if (prepared.openWizard) {
+        showToast(`"${prepared.model.name}" importado! Assistente Multicor aberto ao lado.`);
+      } else {
+        showToast(`Modelo "${prepared.model.name}" importado para a mesa AD5X.`);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Erro ao ler arquivo 3D.', 'err');
     } finally {
@@ -531,8 +617,9 @@ export default function App() {
   }, [nozzleSize, plateType, firmwareMode, process, slots, flush, showToast]);
 
   const runSlice = useCallback(
-    async (overrideModels?: SceneModel[]) => {
+    async (overrideModels?: SceneModel[], overrideSlots?: IfsSlot[]) => {
       const targetModels = overrideModels ?? models;
+      const targetSlots = overrideSlots ?? slots;
       const visibleModels = targetModels.filter((m) => m.visible);
       if (visibleModels.length === 0) {
         showToast('Adicione pelo menos um modelo visível na mesa antes de fatiar.', 'err');
@@ -557,7 +644,7 @@ export default function App() {
         if (shouldUseOrcaCpp && window.electronAPI?.sliceWithOrcaCli) {
           const isMulticolor = plateHasMulticolorPainting(visibleModels);
           const modelBytes = isMulticolor
-            ? await exportModelsToMulticolor3MF(visibleModels, slots)
+            ? await exportModelsToMulticolor3MF(visibleModels, targetSlots)
             : exportModelsToBinarySTL(visibleModels);
           const modelFileName = isMulticolor ? 'bamborca_plate.3mf' : 'bamborca_plate.stl';
 
@@ -566,7 +653,7 @@ export default function App() {
             plateType,
             firmwareMode,
             process,
-            slots,
+            slots: targetSlots,
             flush,
           });
           const orcaRes = await window.electronAPI.sliceWithOrcaCli({
@@ -584,7 +671,7 @@ export default function App() {
             result = parseOrcaGcodeToSliceResult({
               gcode: orcaRes.gcode,
               orca3mfBytes: orcaRes.threeMfBytes,
-              slots,
+              slots: targetSlots,
               process,
               flush,
               nozzleSize,
@@ -602,7 +689,7 @@ export default function App() {
         if (!result) {
           result = slicePlate({
             models: targetModels,
-            slots,
+            slots: targetSlots,
             process,
             flush,
             nozzleSize,
@@ -625,7 +712,7 @@ export default function App() {
             firmwareMode,
             nozzleSize,
             models: targetModels,
-            slots,
+            slots: targetSlots,
             process,
             flush,
             sliceResult: result,
@@ -663,6 +750,62 @@ export default function App() {
       telemetry,
       showToast,
     ]
+  );
+
+  const handleExtractMultipart = useCallback(
+    (
+      sourceModelId: string,
+      newParts: SceneModel[],
+      modeLabel: string,
+      options?: ExtractMultipartOptions
+    ) => {
+      let preparedParts = newParts;
+      if (options?.isolateFirstPlate && newParts.length > 1) {
+        const hasPlate1 = newParts.some((p, idx) => (p.plateGroup ?? idx + 1) === 1);
+        preparedParts = newParts.map((p, idx) => ({
+          ...p,
+          visible: hasPlate1 ? (p.plateGroup ?? idx + 1) === 1 : idx === 0,
+        }));
+      }
+
+      const nextModels = [...models.filter((m) => m.id !== sourceModelId), ...preparedParts];
+      const nextSlots = options?.syncColorsHex?.length
+        ? buildSyncedSlots(slots, options.syncColorsHex)
+        : slots;
+      const firstVisible = preparedParts.find((p) => p.visible) ?? preparedParts[0];
+
+      setModels(nextModels);
+      if (firstVisible) setSelectedModelId(firstVisible.id);
+      setSliceResult(null);
+      setAutoSegmentOpen(false);
+      if (options?.syncColorsHex?.length) {
+        setSlots(nextSlots);
+        setColorViewMode('ifs_slots');
+      }
+
+      if (options?.sliceAfter) {
+        showToast(
+          `${preparedParts.length} peças geradas! Fatiando Mesa 1 (ative as demais pelo olho em Objetos na Mesa).`
+        );
+        void runSlice(nextModels, nextSlots);
+      } else {
+        showToast(`${preparedParts.length} peças criadas (${modeLabel}) e organizadas na mesa AD5X!`);
+      }
+    },
+    [models, slots, runSlice, showToast]
+  );
+
+  const handleSyncAndSliceCurrent = useCallback(
+    (colorsHex: string[]) => {
+      const nextSlots = colorsHex.length ? buildSyncedSlots(slots, colorsHex) : slots;
+      if (colorsHex.length) {
+        setSlots(nextSlots);
+        setColorViewMode('ifs_slots');
+      }
+      setAutoSegmentOpen(false);
+      void runSlice(models, nextSlots);
+    },
+    [models, slots, runSlice]
   );
 
   const handleGenerateCalibration = useCallback(
@@ -1175,7 +1318,13 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         onSlicePlate={() => void runSlice()}
         hasSliceResult={Boolean(sliceResult)}
         agentOpen={agentOpen}
-        onToggleAgent={() => setAgentOpen((o) => !o)}
+        onToggleAgent={() =>
+          setAgentOpen((prev) => {
+            const next = !prev;
+            if (next) setAutoSegmentOpen(false);
+            return next;
+          })
+        }
         unreadAlerts={watchdogAlerts.length}
         printerOnline={telemetry.online}
       />
@@ -1232,23 +1381,29 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
               onPreviewColorModeChange={setPreviewColorMode}
               colorViewMode={colorViewMode}
               autoSegmentOpen={autoSegmentOpen}
-              onToggleAutoSegment={() => setAutoSegmentOpen((o) => !o)}
-            >
-              <AutoSegmentPanel
-                open={autoSegmentOpen}
-                onClose={() => setAutoSegmentOpen(false)}
-                model={models.find((m) => m.id === selectedModelId) ?? models[0] ?? null}
-                slots={slots}
-                colorViewMode={colorViewMode}
-                onColorViewModeChange={setColorViewMode}
-                aiSettings={aiSegmenterSettings}
-                onUpdateAiSettings={(patch) => setAiSegmenterSettings((prev) => ({ ...prev, ...patch }))}
-                onUpdateModel={handleUpdateModel}
-                onExtractMultipart={handleExtractMultipart}
-                onSyncPlateColorsToIfs={handleSyncPlateColorsToIfs}
-                onToast={showToast}
-              />
-            </Viewport3D>
+              onToggleAutoSegment={() =>
+                setAutoSegmentOpen((prev) => {
+                  const next = !prev;
+                  if (next) setAgentOpen(false);
+                  return next;
+                })
+              }
+            />
+            <AutoSegmentPanel
+              open={autoSegmentOpen}
+              onClose={() => setAutoSegmentOpen(false)}
+              model={models.find((m) => m.id === selectedModelId) ?? models[0] ?? null}
+              slots={slots}
+              colorViewMode={colorViewMode}
+              onColorViewModeChange={setColorViewMode}
+              aiSettings={aiSegmenterSettings}
+              onUpdateAiSettings={(patch) => setAiSegmenterSettings((prev) => ({ ...prev, ...patch }))}
+              onUpdateModel={handleUpdateModel}
+              onExtractMultipart={handleExtractMultipart}
+              onSyncPlateColorsToIfs={handleSyncPlateColorsToIfs}
+              onSyncAndSliceCurrent={handleSyncAndSliceCurrent}
+              onToast={showToast}
+            />
           </>
         )}
 
@@ -1354,7 +1509,7 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         {/* Toast Notification */}
         {toast && (
           <div
-            className={`fixed top-14 right-4 max-w-md px-3.5 py-2 rounded-lg shadow-2xl border text-[12px] font-medium flex items-center gap-2 z-50 pointer-events-none ${
+            className={`fixed bottom-4 right-4 max-w-md px-3.5 py-2 rounded-lg shadow-2xl border text-[12px] font-medium flex items-center gap-2 z-50 pointer-events-none ${
               toast.type === 'ok'
                 ? 'bg-[#16221c]/95 border-[#00b36b]/60 text-[#34d399]'
                 : 'bg-[#2a1618]/95 border-[#ef4444]/60 text-[#fca5a5]'

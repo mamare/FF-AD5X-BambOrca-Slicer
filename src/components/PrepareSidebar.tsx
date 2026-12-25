@@ -354,7 +354,7 @@ export function PrepareSidebar({
           </div>
           {models.length === 0 ? (
             <p className="text-[11px] text-[#6c7586] italic">
-              Importe um STL/OBJ/3MF ou escolha um modelo AD5X na barra superior.
+              Importe um GLB/FBX/STL/OBJ/3MF ou escolha um modelo na barra superior.
             </p>
           ) : (
             <div className="space-y-1">

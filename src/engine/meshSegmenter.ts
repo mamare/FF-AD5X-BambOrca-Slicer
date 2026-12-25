@@ -63,6 +63,85 @@ function rgbToHex(r: number, g: number, b: number): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
+/** Redmean perceptual RGB squared distance (fast CIELAB approximation). */
+function colorDist2(r1: number, g1: number, b1: number, r2: number, g2: number, b2: number): number {
+  const rMean = (r1 + r2) * 0.5;
+  const dr = r1 - r2;
+  const dg = g1 - g2;
+  const db = b1 - b2;
+  return (2 + rMean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rMean) / 256) * db * db;
+}
+
+export interface ModelColorAnalysis {
+  hasMultipleColors: boolean;
+  estimatedColors: number;
+  palettePreview: string[];
+}
+
+/**
+ * Inspects per-triangle RGB colors to determine whether a model has multiple distinct
+ * colors (e.g. textured GLB/GLTF or projected reference colors) and estimates a sensible
+ * starting cluster count for 1-click auto-segmentation.
+ */
+export function analyzeModelColors(rgb?: Uint8Array): ModelColorAnalysis {
+  if (!rgb || rgb.length < 9) {
+    return { hasMultipleColors: false, estimatedColors: 6, palettePreview: [] };
+  }
+
+  const triCount = Math.floor(rgb.length / 3);
+  const stride = Math.max(1, Math.floor(triCount / 3600));
+  const buckets = new Map<number, { count: number; sumR: number; sumG: number; sumB: number }>();
+  let sampleCount = 0;
+
+  for (let t = 0; t < triCount; t += stride) {
+    const off = t * 3;
+    const r = rgb[off];
+    const g = rgb[off + 1];
+    const b = rgb[off + 2];
+    const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.count++;
+      existing.sumR += r;
+      existing.sumG += g;
+      existing.sumB += b;
+    } else {
+      buckets.set(key, { count: 1, sumR: r, sumG: g, sumB: b });
+    }
+    sampleCount++;
+  }
+
+  const minBucketCount = Math.max(2, Math.floor(sampleCount * 0.005));
+  const allBuckets = Array.from(buckets.values());
+  const filtered = allBuckets.filter((bk) => bk.count >= minBucketCount);
+  const candidates = (filtered.length > 0 ? filtered : allBuckets).sort((a, b) => b.count - a.count);
+
+  const picked: Array<[number, number, number]> = [];
+  for (const bk of candidates) {
+    if (picked.length >= 12) break;
+    const avgR = bk.sumR / bk.count;
+    const avgG = bk.sumG / bk.count;
+    const avgB = bk.sumB / bk.count;
+    let distinct = true;
+    for (const [pr, pg, pb] of picked) {
+      if (colorDist2(avgR, avgG, avgB, pr, pg, pb) < 10500) {
+        distinct = false;
+        break;
+      }
+    }
+    if (distinct) {
+      picked.push([avgR, avgG, avgB]);
+    }
+  }
+
+  const hasMultipleColors = picked.length >= 2;
+  return {
+    hasMultipleColors,
+    estimatedColors: hasMultipleColors ? Math.max(2, Math.min(12, picked.length)) : 6,
+    palettePreview: picked.map(([r, g, b]) => rgbToHex(r, g, b)),
+  };
+}
+
 function quantKey(x: number, y: number, z: number): string {
   return `${Math.round(x * 500)}_${Math.round(y * 500)}_${Math.round(z * 500)}`;
 }
@@ -360,15 +439,6 @@ export function autoSegmentMesh(model: SceneModel, options: AutoSegmentOptions):
     // First center = median sample
     const firstT = sampleIndices[Math.floor(sampleIndices.length / 2)] ?? 0;
     centers.push([rgb[firstT * 3], rgb[firstT * 3 + 1], rgb[firstT * 3 + 2]]);
-
-    const colorDist2 = (r1: number, g1: number, b1: number, r2: number, g2: number, b2: number) => {
-      const rMean = (r1 + r2) * 0.5;
-      const dr = r1 - r2;
-      const dg = g1 - g2;
-      const db = b1 - b2;
-      // Redmean perceptual color distance (fast CIELAB approximation)
-      return (2 + rMean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rMean) / 256) * db * db;
-    };
 
     for (let ci = 1; ci < k; ci++) {
       let farthestIdx = sampleIndices[0];

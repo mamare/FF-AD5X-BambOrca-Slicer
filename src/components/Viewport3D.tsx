@@ -813,7 +813,7 @@ export function Viewport3D({
 
   return (
     <div
-      className="relative flex-1 h-full bg-[#181b20] overflow-hidden"
+      className="relative flex-1 min-w-0 h-full bg-[#181b20] overflow-hidden"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragOver(true);
@@ -831,254 +831,255 @@ export function Viewport3D({
 
       {isDragOver && (
         <div className="pointer-events-none absolute inset-4 rounded-xl border-2 border-dashed border-[#00c978] bg-[#00b36b]/15 flex items-center justify-center z-30">
-          <div className="text-[16px] font-bold text-[#34d399]">
-            Solte seu arquivo .STL, .OBJ ou .3MF na mesa 220×220 mm da AD5X
+          <div className="text-[16px] font-bold text-[#34d399] text-center px-4">
+            Solte seu arquivo .GLB, .FBX, .STL, .OBJ ou .3MF na mesa 220×220 mm da AD5X
           </div>
         </div>
       )}
 
-      {/* Top Floating Bambu/Orca Studio Toolbar */}
-      <div className="absolute top-3 left-1/2 -translate-x-1/2 flex flex-nowrap items-center justify-center gap-1 bg-[#1e2127]/95 backdrop-blur-md border border-[#313642] rounded-lg px-2 py-1 shadow-xl z-10 max-w-[calc(100%-24px)]">
-        <button
-          id="btn-import-model"
-          onClick={onImportModel}
-          title="Importar STL, OBJ ou 3MF (ou arraste para a mesa)"
-          className="flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap bg-[#272b34] hover:bg-[#323845] text-white transition-colors cursor-pointer"
-        >
-          <FolderOpen className="w-3.5 h-3.5 text-[#00c978] shrink-0" />
-          <span>Importar</span>
-        </button>
-
-        <div className="relative">
+      {/* Top Toolbar + Contextual Tool Bar (flex-col stack — NEVER overlaps at any width) */}
+      <div className="absolute top-3 inset-x-3 flex flex-col items-center gap-2 z-20 pointer-events-none">
+        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 bg-[#1e2127]/95 backdrop-blur-md border border-[#313642] rounded-lg px-2 py-1 shadow-xl max-w-full">
           <button
-            id="btn-sample-models"
-            onClick={() => setShowSampleMenu((v) => !v)}
-            className="flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap text-[#d1d5db] hover:bg-[#2a2f3a] transition-colors cursor-pointer"
+            id="btn-import-model"
+            onClick={onImportModel}
+            title="Importar GLB, FBX, STL, OBJ ou 3MF (ou arraste para a mesa)"
+            className="flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap bg-[#272b34] hover:bg-[#323845] text-white transition-colors cursor-pointer"
           >
-            <Box className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
-            <span className="hidden xl:inline">Modelos</span>
+            <FolderOpen className="w-3.5 h-3.5 text-[#00c978] shrink-0" />
+            <span>Importar</span>
           </button>
-          {showSampleMenu && (
-            <div className="absolute left-0 top-9 w-56 bg-[#1e2127] border border-[#353b48] rounded-lg shadow-2xl p-1 z-30">
+
+          <div className="relative">
+            <button
+              id="btn-sample-models"
+              onClick={() => setShowSampleMenu((v) => !v)}
+              className="flex items-center gap-1.5 px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap text-[#d1d5db] hover:bg-[#2a2f3a] transition-colors cursor-pointer"
+            >
+              <Box className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+              <span className="hidden 2xl:inline">Modelos</span>
+            </button>
+            {showSampleMenu && (
+              <div className="absolute left-0 top-9 w-56 bg-[#1e2127] border border-[#353b48] rounded-lg shadow-2xl p-1 z-30">
+                {[
+                  { id: 'ad5x_badge_4color' as const, label: 'Emblema AD5X 4-Cores IFS' },
+                  { id: 'ifs_keychain' as const, label: 'Chaveiro Bicolor IFS' },
+                  { id: 'benchy_block' as const, label: 'Barco Teste CoreXY 3-Cores' },
+                  { id: 'calibration_cube' as const, label: 'Cubo XYZ AD5X 20mm' },
+                ].map((item) => (
+                  <button
+                    key={item.id}
+                    onClick={() => {
+                      onAddSampleModel(item.id);
+                      setShowSampleMenu(false);
+                    }}
+                    className="w-full text-left px-2.5 py-1.5 rounded text-[12px] text-[#e5e7eb] hover:bg-[#00b36b]/20 hover:text-white cursor-pointer"
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="w-px h-5 bg-[#313642] mx-0.5" />
+
+          {mode === 'prepare' && (
+            <>
               {[
-                { id: 'ad5x_badge_4color' as const, label: 'Emblema AD5X 4-Cores IFS' },
-                { id: 'ifs_keychain' as const, label: 'Chaveiro Bicolor IFS' },
-                { id: 'benchy_block' as const, label: 'Barco Teste CoreXY 3-Cores' },
-                { id: 'calibration_cube' as const, label: 'Cubo XYZ AD5X 20mm' },
-              ].map((item) => (
+                { id: 'move' as const, label: 'Mover', icon: Move, title: 'Mover (Gizmo 3D + valores)' },
+                { id: 'rotate' as const, label: 'Girar', icon: RotateCw, title: 'Rotacionar (Gizmo 3D + graus)' },
+                { id: 'scale' as const, label: 'Escala', icon: Maximize2, title: 'Escalar (Gizmo 3D + %)' },
+                { id: 'lay_on_face' as const, label: 'Deitar Face', icon: SquareDashedBottom, title: 'Clique numa face da peça para deitá-la na mesa' },
+                { id: 'cut' as const, label: 'Cortar Z', icon: Scissors, title: 'Dividir peça horizontalmente em Base + Topo' },
+                { id: 'paint' as const, label: 'Pintura IFS', icon: Paintbrush, title: 'Pintar faces 3D ou faixas de altura (4 cores IFS)' },
+              ].map((tool) => {
+                const Icon = tool.icon;
+                const isAct = activeTool === tool.id;
+                return (
+                  <button
+                    key={tool.id}
+                    disabled={!selectedModel}
+                    title={tool.title}
+                    onClick={() => {
+                      if (tool.id === 'cut' && selectedModel) {
+                        setCutZ(Number(((selectedModel.dimensions[2] * selectedModel.scale[2]) / 2).toFixed(1)));
+                      }
+                      setActiveTool(isAct ? 'none' : tool.id);
+                    }}
+                    className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] whitespace-nowrap transition-colors cursor-pointer disabled:opacity-35 ${
+                      isAct
+                        ? 'bg-[#00b36b] text-[#0c1410] font-semibold'
+                        : 'text-[#cbd5e1] hover:bg-[#2a2f3a]'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span className="hidden">{tool.label}</span>
+                  </button>
+                );
+              })}
+
+              <div className="w-px h-5 bg-[#313642] mx-0.5" />
+
+              {onToggleAutoSegment && (
                 <button
-                  key={item.id}
-                  onClick={() => {
-                    onAddSampleModel(item.id);
-                    setShowSampleMenu(false);
-                  }}
-                  className="w-full text-left px-2.5 py-1.5 rounded text-[12px] text-[#e5e7eb] hover:bg-[#00b36b]/20 hover:text-white cursor-pointer"
+                  onClick={onToggleAutoSegment}
+                  title="Auto-Segmentar 3D por IA / GLB / Foto de Referência + Multi-Partes (N-Cores)"
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                    autoSegmentOpen
+                      ? 'bg-[#00b36b] text-[#0c1410]'
+                      : 'bg-[#00b36b]/15 text-[#34d399] border border-[#00b36b]/40 hover:bg-[#00b36b]/25'
+                  }`}
                 >
-                  {item.label}
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span>Segmentar IA</span>
+                </button>
+              )}
+
+              <button
+                disabled={models.length === 0}
+                title="Auto-Organizar todos os objetos na mesa 220×220"
+                onClick={onAutoArrange}
+                className="p-1.5 rounded text-[#38bdf8] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
+              >
+                <LayoutGrid className="w-3.5 h-3.5" />
+              </button>
+              <button
+                disabled={!selectedModel}
+                title="Centralizar objeto na mesa"
+                onClick={() => selectedModel && onUpdateModel(selectedModel.id, { position: [0, 0, 0] })}
+                className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+              </button>
+              <button
+                disabled={!selectedModel}
+                title="Apoiar na mesa (Z=0)"
+                onClick={() =>
+                  selectedModel &&
+                  onUpdateModel(selectedModel.id, {
+                    position: [selectedModel.position[0], selectedModel.position[1], 0],
+                  })
+                }
+                className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
+              >
+                <ArrowDownToLine className="w-3.5 h-3.5" />
+              </button>
+              <button
+                disabled={!selectedModel}
+                title="Duplicar objeto"
+                onClick={() => selectedModel && onDuplicateModel(selectedModel.id)}
+                className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+              </button>
+              <button
+                disabled={!selectedModel}
+                title="Remover objeto"
+                onClick={() => selectedModel && onDeleteModel(selectedModel.id)}
+                className="p-1.5 rounded text-[#f87171] hover:bg-[#ef4444]/15 disabled:opacity-35 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+
+          {mode === 'preview' && (
+            <div className="flex items-center gap-1 whitespace-nowrap">
+              <span className="text-[11px] text-[#9aa3b2] px-1 hidden 2xl:inline">Cor:</span>
+              {[
+                { id: 'line_type' as const, label: 'Tipo' },
+                { id: 'filament' as const, label: 'IFS' },
+                { id: 'speed' as const, label: 'Veloc.' },
+              ].map((opt) => (
+                <button
+                  key={opt.id}
+                  onClick={() => onPreviewColorModeChange(opt.id)}
+                  className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer ${
+                    previewColorMode === opt.id
+                      ? 'bg-[#00b36b] text-[#0c1410] font-semibold'
+                      : 'text-[#cbd5e1] hover:bg-[#2a2f3a]'
+                  }`}
+                >
+                  {opt.label}
                 </button>
               ))}
             </div>
           )}
         </div>
 
-        <div className="w-px h-5 bg-[#313642] mx-0.5" />
-
-        {mode === 'prepare' && (
-          <>
-            {[
-              { id: 'move' as const, label: 'Mover', icon: Move, title: 'Mover (Gizmo 3D + valores)' },
-              { id: 'rotate' as const, label: 'Girar', icon: RotateCw, title: 'Rotacionar (Gizmo 3D + graus)' },
-              { id: 'scale' as const, label: 'Escala', icon: Maximize2, title: 'Escalar (Gizmo 3D + %)' },
-              { id: 'lay_on_face' as const, label: 'Deitar Face', icon: SquareDashedBottom, title: 'Clique numa face da peça para deitá-la na mesa' },
-              { id: 'cut' as const, label: 'Cortar Z', icon: Scissors, title: 'Dividir peça horizontalmente em Base + Topo' },
-              { id: 'paint' as const, label: 'Pintura IFS', icon: Paintbrush, title: 'Pintar faces 3D ou faixas de altura (4 cores IFS)' },
-            ].map((tool) => {
-              const Icon = tool.icon;
-              const isAct = activeTool === tool.id;
-              return (
-                <button
-                  key={tool.id}
-                  disabled={!selectedModel}
-                  title={tool.title}
-                  onClick={() => {
-                    if (tool.id === 'cut' && selectedModel) {
-                      setCutZ(Number(((selectedModel.dimensions[2] * selectedModel.scale[2]) / 2).toFixed(1)));
-                    }
-                    setActiveTool(isAct ? 'none' : tool.id);
-                  }}
-                  className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] whitespace-nowrap transition-colors cursor-pointer disabled:opacity-35 ${
-                    isAct
-                      ? 'bg-[#00b36b] text-[#0c1410] font-semibold'
-                      : 'text-[#cbd5e1] hover:bg-[#2a2f3a]'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden">{tool.label}</span>
-                </button>
-              );
-            })}
-
-            <div className="w-px h-5 bg-[#313642] mx-0.5" />
-
-            {onToggleAutoSegment && (
-              <button
-                onClick={onToggleAutoSegment}
-                title="Auto-Segmentar 3D por IA / GLB / Foto de Referência + Multi-Partes (N-Cores)"
-                className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                  autoSegmentOpen
-                    ? 'bg-[#00b36b] text-[#0c1410]'
-                    : 'bg-[#00b36b]/15 text-[#34d399] border border-[#00b36b]/40 hover:bg-[#00b36b]/25'
-                }`}
-              >
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                <span>Segmentar IA</span>
-              </button>
+        {/* Floating Tool Contextual Bar (stacked directly under top toolbar) */}
+        {mode === 'prepare' && selectedModel && activeTool !== 'none' && (
+          <div className="pointer-events-auto bg-[#1e2127]/95 backdrop-blur-md border border-[#353b48] rounded-lg px-3 py-2 shadow-2xl max-w-full">
+            {activeTool === 'move' && (
+              <div className="flex flex-wrap items-center justify-center gap-2.5 text-[12px]">
+                <span className="text-[#00c978] font-semibold text-[11px]">Gizmo 3D + mm</span>
+                {(['X', 'Y', 'Z'] as const).map((axis, idx) => (
+                  <label key={axis} className="flex items-center gap-1">
+                    <span className="text-[11px] text-[#9aa3b2] font-mono-num">{axis}</span>
+                    <input
+                      type="number"
+                      step={2}
+                      value={selectedModel.position[idx]}
+                      onChange={(e) => {
+                        const next: [number, number, number] = [...selectedModel.position];
+                        next[idx] = Number(e.target.value) || 0;
+                        onUpdateModel(selectedModel.id, { position: next });
+                      }}
+                      className="w-16 bg-[#14161a] border border-[#353b48] rounded px-1.5 py-0.5 text-[12px] font-mono-num text-white"
+                    />
+                  </label>
+                ))}
+              </div>
             )}
 
-            <button
-              disabled={models.length === 0}
-              title="Auto-Organizar todos os objetos na mesa 220×220"
-              onClick={onAutoArrange}
-              className="p-1.5 rounded text-[#38bdf8] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
-            >
-              <LayoutGrid className="w-3.5 h-3.5" />
-            </button>
-            <button
-              disabled={!selectedModel}
-              title="Centralizar objeto na mesa"
-              onClick={() => selectedModel && onUpdateModel(selectedModel.id, { position: [0, 0, 0] })}
-              className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
-            >
-              <Crosshair className="w-3.5 h-3.5" />
-            </button>
-            <button
-              disabled={!selectedModel}
-              title="Apoiar na mesa (Z=0)"
-              onClick={() =>
-                selectedModel &&
-                onUpdateModel(selectedModel.id, {
-                  position: [selectedModel.position[0], selectedModel.position[1], 0],
-                })
-              }
-              className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
-            >
-              <ArrowDownToLine className="w-3.5 h-3.5" />
-            </button>
-            <button
-              disabled={!selectedModel}
-              title="Duplicar objeto"
-              onClick={() => selectedModel && onDuplicateModel(selectedModel.id)}
-              className="p-1.5 rounded text-[#cbd5e1] hover:bg-[#2a2f3a] disabled:opacity-35 cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5" />
-            </button>
-            <button
-              disabled={!selectedModel}
-              title="Remover objeto"
-              onClick={() => selectedModel && onDeleteModel(selectedModel.id)}
-              className="p-1.5 rounded text-[#f87171] hover:bg-[#ef4444]/15 disabled:opacity-35 cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-          </>
-        )}
+            {activeTool === 'rotate' && (
+              <div className="flex flex-wrap items-center justify-center gap-2.5 text-[12px]">
+                <span className="text-[#00c978] font-semibold text-[11px]">Rotação (°)</span>
+                {(['X', 'Y', 'Z'] as const).map((axis, idx) => (
+                  <label key={axis} className="flex items-center gap-1">
+                    <span className="text-[11px] text-[#9aa3b2] font-mono-num">{axis}</span>
+                    <input
+                      type="number"
+                      step={15}
+                      value={selectedModel.rotation[idx]}
+                      onChange={(e) => {
+                        const next: [number, number, number] = [...selectedModel.rotation];
+                        next[idx] = Number(e.target.value) || 0;
+                        onUpdateModel(selectedModel.id, { rotation: next });
+                      }}
+                      className="w-16 bg-[#14161a] border border-[#353b48] rounded px-1.5 py-0.5 text-[12px] font-mono-num text-white"
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
 
-        {mode === 'preview' && (
-          <div className="flex items-center gap-1 whitespace-nowrap">
-            <span className="text-[11px] text-[#9aa3b2] px-1 hidden 2xl:inline">Cor:</span>
-            {[
-              { id: 'line_type' as const, label: 'Tipo' },
-              { id: 'filament' as const, label: 'IFS' },
-              { id: 'speed' as const, label: 'Veloc.' },
-            ].map((opt) => (
-              <button
-                key={opt.id}
-                onClick={() => onPreviewColorModeChange(opt.id)}
-                className={`px-2 py-1 rounded text-[11px] font-medium whitespace-nowrap cursor-pointer ${
-                  previewColorMode === opt.id
-                    ? 'bg-[#00b36b] text-[#0c1410] font-semibold'
-                    : 'text-[#cbd5e1] hover:bg-[#2a2f3a]'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
+            {activeTool === 'scale' && (
+              <div className="flex flex-wrap items-center justify-center gap-2.5 text-[12px]">
+                <span className="text-[#00c978] font-semibold text-[11px]">Escala (%)</span>
+                <input
+                  type="number"
+                  min={10}
+                  max={400}
+                  step={5}
+                  value={Math.round(selectedModel.scale[0] * 100)}
+                  onChange={(e) => {
+                    const pct = Math.max(10, Math.min(400, Number(e.target.value) || 100)) / 100;
+                    onUpdateModel(selectedModel.id, { scale: [pct, pct, pct] });
+                  }}
+                  className="w-20 bg-[#14161a] border border-[#353b48] rounded px-2 py-0.5 font-mono-num text-white"
+                />
+                <span className="text-[11px] text-[#7c8596] font-mono-num">
+                  {(selectedModel.dimensions[0] * selectedModel.scale[0]).toFixed(1)}×
+                  {(selectedModel.dimensions[1] * selectedModel.scale[1]).toFixed(1)}×
+                  {(selectedModel.dimensions[2] * selectedModel.scale[2]).toFixed(1)} mm
+                </span>
+              </div>
+            )}
 
-      {/* Floating Tool Contextual Popover */}
-      {mode === 'prepare' && selectedModel && activeTool !== 'none' && (
-        <div className="absolute top-14 left-1/2 -translate-x-1/2 bg-[#1e2127]/95 backdrop-blur-md border border-[#353b48] rounded-lg px-3.5 py-2.5 shadow-2xl z-10 min-w-[360px]">
-          {activeTool === 'move' && (
-            <div className="flex items-center gap-3 text-[12px]">
-              <span className="text-[#00c978] font-semibold text-[11px]">Gizmo 3D + mm</span>
-              {(['X', 'Y', 'Z'] as const).map((axis, idx) => (
-                <label key={axis} className="flex items-center gap-1">
-                  <span className="text-[11px] text-[#9aa3b2] font-mono-num">{axis}</span>
-                  <input
-                    type="number"
-                    step={2}
-                    value={selectedModel.position[idx]}
-                    onChange={(e) => {
-                      const next: [number, number, number] = [...selectedModel.position];
-                      next[idx] = Number(e.target.value) || 0;
-                      onUpdateModel(selectedModel.id, { position: next });
-                    }}
-                    className="w-16 bg-[#14161a] border border-[#353b48] rounded px-1.5 py-0.5 text-[12px] font-mono-num text-white"
-                  />
-                </label>
-              ))}
-            </div>
-          )}
-
-          {activeTool === 'rotate' && (
-            <div className="flex items-center gap-3 text-[12px]">
-              <span className="text-[#00c978] font-semibold text-[11px]">Rotação (°)</span>
-              {(['X', 'Y', 'Z'] as const).map((axis, idx) => (
-                <label key={axis} className="flex items-center gap-1">
-                  <span className="text-[11px] text-[#9aa3b2] font-mono-num">{axis}</span>
-                  <input
-                    type="number"
-                    step={15}
-                    value={selectedModel.rotation[idx]}
-                    onChange={(e) => {
-                      const next: [number, number, number] = [...selectedModel.rotation];
-                      next[idx] = Number(e.target.value) || 0;
-                      onUpdateModel(selectedModel.id, { rotation: next });
-                    }}
-                    className="w-16 bg-[#14161a] border border-[#353b48] rounded px-1.5 py-0.5 text-[12px] font-mono-num text-white"
-                  />
-                </label>
-              ))}
-            </div>
-          )}
-
-          {activeTool === 'scale' && (
-            <div className="flex items-center gap-3 text-[12px]">
-              <span className="text-[#00c978] font-semibold text-[11px]">Escala (%)</span>
-              <input
-                type="number"
-                min={10}
-                max={400}
-                step={5}
-                value={Math.round(selectedModel.scale[0] * 100)}
-                onChange={(e) => {
-                  const pct = Math.max(10, Math.min(400, Number(e.target.value) || 100)) / 100;
-                  onUpdateModel(selectedModel.id, { scale: [pct, pct, pct] });
-                }}
-                className="w-20 bg-[#14161a] border border-[#353b48] rounded px-2 py-0.5 font-mono-num text-white"
-              />
-              <span className="text-[11px] text-[#7c8596] font-mono-num">
-                {(selectedModel.dimensions[0] * selectedModel.scale[0]).toFixed(1)}×
-                {(selectedModel.dimensions[1] * selectedModel.scale[1]).toFixed(1)}×
-                {(selectedModel.dimensions[2] * selectedModel.scale[2]).toFixed(1)} mm
-              </span>
-            </div>
-          )}
-
-          {activeTool === 'lay_on_face' && (
-            <div className="text-[11px] text-[#dbe1eb] flex items-center justify-between gap-3">
+            {activeTool === 'lay_on_face' && (
+              <div className="text-[11px] text-[#dbe1eb] flex flex-wrap items-center justify-between gap-2.5">
               <span>
                 <b className="text-[#00c978]">Deitar na Face:</b> clique em qualquer face plana do modelo 3D para
                 apoiá-la automaticamente na mesa PEI.
@@ -1129,9 +1130,9 @@ export function Viewport3D({
 
           {activeTool === 'paint' && (
             <div className="space-y-2 text-[12px]">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-semibold text-white text-[11px]">Ajuste Fino & Pintura IFS</span>
-                <div className="flex gap-1 bg-[#14161a] p-0.5 rounded border border-[#2d323e] text-[10px]">
+                <div className="flex flex-wrap gap-1 bg-[#14161a] p-0.5 rounded border border-[#2d323e] text-[10px]">
                   {[
                     { id: 'sphere_brush' as const, label: 'Pincel 3D' },
                     { id: 'region_fill' as const, label: 'Região IA' },
@@ -1151,7 +1152,7 @@ export function Viewport3D({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {slots.map((s) => (
                   <button
                     key={s.slotId}
@@ -1179,7 +1180,7 @@ export function Viewport3D({
               </div>
 
               {paintMode === 'sphere_brush' && (
-                <div className="flex items-center gap-3 text-[11px] text-[#9aa3b2]">
+                <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[#9aa3b2]">
                   <span className="shrink-0">Raio do Pincel: <strong className="text-[#34d399] font-mono-num">{brushRadiusMm} mm</strong></span>
                   <input
                     type="range"
@@ -1188,7 +1189,7 @@ export function Viewport3D({
                     step={0.5}
                     value={brushRadiusMm}
                     onChange={(e) => setBrushRadiusMm(Number(e.target.value))}
-                    className="flex-1 accent-[#00b36b]"
+                    className="flex-1 min-w-[100px] accent-[#00b36b]"
                   />
                   <span className="text-[10px] shrink-0">Clique no 3D p/ retocar</span>
                 </div>
@@ -1207,7 +1208,7 @@ export function Viewport3D({
               )}
 
               {paintMode === 'height_band' && (
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <label className="flex items-center gap-1 text-[11px] text-[#9aa3b2]">
                     Z mín:
                     <input
@@ -1261,13 +1262,14 @@ export function Viewport3D({
           )}
         </div>
       )}
+      </div>
 
-      {/* Optional Overlay Panel (e.g. Auto-Segmenter Studio) */}
+      {/* Optional Overlay Panel */}
       {children}
 
       {/* Camera View Controls (Bottom Left) */}
-      <div className="absolute bottom-3 left-3 flex items-center gap-2 z-10">
-        <div className="flex items-center gap-1 bg-[#1e2127]/90 backdrop-blur border border-[#313642] rounded-md p-1">
+      <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center gap-2 z-10 pointer-events-none">
+        <div className="pointer-events-auto flex items-center gap-1 bg-[#1e2127]/90 backdrop-blur border border-[#313642] rounded-md p-1">
           <Compass className="w-3.5 h-3.5 text-[#7c8596] mx-1" />
           {(
             [
@@ -1288,7 +1290,7 @@ export function Viewport3D({
         </div>
 
         {selectedModel && (
-          <div className="bg-[#1e2127]/90 backdrop-blur border border-[#313642] rounded-md px-2.5 py-1 text-[11px] font-mono-num text-[#cbd5e1]">
+          <div className="pointer-events-auto max-w-full truncate bg-[#1e2127]/90 backdrop-blur border border-[#313642] rounded-md px-2.5 py-1 text-[11px] font-mono-num text-[#cbd5e1]">
             <span className="text-[#00c978] font-semibold mr-2">{selectedModel.name}</span>
             {(selectedModel.dimensions[0] * selectedModel.scale[0]).toFixed(1)} ×{' '}
             {(selectedModel.dimensions[1] * selectedModel.scale[1]).toFixed(1)} ×{' '}
@@ -1324,7 +1326,7 @@ export function Viewport3D({
             </span>
           </div>
 
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-3 bg-[#1e2127]/95 backdrop-blur border border-[#313642] rounded-lg px-3.5 py-2 shadow-xl z-10 min-w-[360px]">
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-3 bg-[#1e2127]/95 backdrop-blur border border-[#313642] rounded-lg px-3.5 py-2 shadow-xl z-10 min-w-[280px] max-w-[calc(100%-24px)]">
             <button
               onClick={() => setIsPlaying((p) => !p)}
               className="w-7 h-7 rounded bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] flex items-center justify-center cursor-pointer"
