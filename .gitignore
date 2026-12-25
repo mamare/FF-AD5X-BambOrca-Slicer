@@ -11,3 +11,8 @@ coverage/
 vendor/orca-engine/*
 !vendor/orca-engine/README.txt
 
+
+# Python
+__pycache__/
+*.pyc
+ai-segmenter/.venv/
