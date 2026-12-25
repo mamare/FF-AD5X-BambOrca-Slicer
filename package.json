@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "description": "Fatiador desktop estilo Bambu Studio / OrcaSlicer dedicado à Flashforge AD5X com IFS 4 cores, otimização anti-desperdício, Z-Mod/QuickSwap e Agente Copiloto Open-Source.",
+  "author": "FF-AD5X BambOrca Contributors",
   "license": "MIT",
   "type": "module",
   "main": "dist-electron/main.js",
