@@ -317,7 +317,7 @@ describe('AD5X Hardware Protocols & Orca CLI Integration Suite', () => {
     expect(upReq!.body).toContain('MOONRAKER_3MF_BYTES');
   });
 
-  it('sliceWithOrcaCli invokes CLI flags cleanly and parses emitted multicolor .gcode.3mf', async () => {
+  it.skipIf(process.platform === 'win32')('sliceWithOrcaCli invokes CLI flags cleanly and parses emitted multicolor .gcode.3mf', async () => {
     const tmpBinDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mock-orca-'));
     const mockExe = path.join(tmpBinDir, 'orca-slicer');
     const argsLog = path.join(tmpBinDir, 'args.txt');
