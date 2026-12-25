@@ -50,10 +50,10 @@ import type {
   SliceResult,
 } from './types/slicer';
 
-function buildSyncedSlots(prevSlots: IfsSlot[], colorsHex: string[]): IfsSlot[] {
+function buildSyncedSlots(prevSlots: IfsSlot[], colorsHex: Array<string | null>): IfsSlot[] {
   return prevSlots.map((slot, idx) =>
     colorsHex[idx]
-      ? { ...slot, colorHex: colorsHex[idx], name: `Canal ${slot.slotId} (${colorsHex[idx]})` }
+      ? { ...slot, colorHex: colorsHex[idx]!, name: `Canal ${slot.slotId} (${colorsHex[idx]})` }
       : slot
   );
 }
@@ -467,20 +467,27 @@ export default function App() {
       setSelectedModelId(plateVisible[0].id);
       setSliceResult(null);
 
-      const plateColors: string[] = [];
+      const slotColors: [string | null, string | null, string | null, string | null] = [
+        null,
+        null,
+        null,
+        null,
+      ];
       for (const pm of plateVisible) {
         for (const reg of pm.segmentedRegions ?? []) {
-          if (!plateColors.includes(reg.colorHex) && plateColors.length < 4) {
-            plateColors.push(reg.colorHex);
+          const sIdx = Math.max(0, Math.min(3, reg.assignedSlot ?? 0));
+          if (!slotColors[sIdx]) {
+            slotColors[sIdx] = reg.colorHex;
           }
         }
       }
-      if (plateColors.length > 0) {
-        setSlots((prev) => buildSyncedSlots(prev, plateColors));
+      const syncedCount = slotColors.filter(Boolean).length;
+      if (syncedCount > 0) {
+        setSlots((prev) => buildSyncedSlots(prev, slotColors));
         setColorViewMode('ifs_slots');
         showToast(
-          `Mesa ${plateGroup} isolada e ${plateColors.length} ${
-            plateColors.length === 1 ? 'cor sincronizada' : 'cores sincronizadas'
+          `Mesa ${plateGroup} isolada e ${syncedCount} ${
+            syncedCount === 1 ? 'cor sincronizada' : 'cores sincronizadas'
           } nos Canais IFS!`
         );
       } else {
@@ -603,10 +610,11 @@ export default function App() {
   );
 
   const handleSyncPlateColorsToIfs = useCallback(
-    (colorsHex: string[]) => {
+    (colorsHex: Array<string | null>) => {
+      const count = colorsHex.filter(Boolean).length;
       setSlots((prev) => buildSyncedSlots(prev, colorsHex));
       setColorViewMode('ifs_slots');
-      showToast(`${Math.min(4, colorsHex.length)} cores da mesa sincronizadas nos Canais IFS C1–C4!`);
+      showToast(`${Math.min(4, count)} cores da mesa sincronizadas nos Canais IFS C1–C4!`);
     },
     [showToast]
   );
@@ -808,7 +816,7 @@ export default function App() {
         showToast(
           usedOrcaCpp
             ? `Fatiado com Motor Orca C++ (${result.totalLayers} camadas • ${result.totalWeightGrams}g • Arachne/Árvore real)`
-            : `Fatiado em ${result.totalLayers} camadas • ${result.totalWeightGrams}g • Economia Anti-Poop: -${result.savedPurgeGrams}g`
+            : `Fatiado em ${result.totalLayers} camadas • ${result.totalWeightGrams}g • Economia Anti-Poop: ${result.savedPurgeGrams}g`
         );
 
         if (agentProvider.autoAnalyzeOnSlice) {
@@ -901,9 +909,9 @@ export default function App() {
   );
 
   const handleSyncAndSliceCurrent = useCallback(
-    (colorsHex: string[]) => {
-      const nextSlots = colorsHex.length ? buildSyncedSlots(slots, colorsHex) : slots;
-      if (colorsHex.length) {
+    (colorsHex: Array<string | null>) => {
+      const nextSlots = colorsHex.some(Boolean) ? buildSyncedSlots(slots, colorsHex) : slots;
+      if (colorsHex.some(Boolean)) {
         setSlots(nextSlots);
         setColorViewMode('ifs_slots');
       }
@@ -937,7 +945,10 @@ export default function App() {
     if (!sliceResult) return;
     setExportBusy(true);
     try {
-      const jobName = (models[0]?.name || 'ad5x_plate').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const jobName = (models.find((m) => m.visible)?.name || models[0]?.name || 'ad5x_plate').replace(
+        /[^a-zA-Z0-9_-]/g,
+        '_'
+      );
       const bytes =
         sliceResult.orca3mfBytes ??
         (await buildAD5XGcode3mf({
@@ -970,7 +981,10 @@ export default function App() {
     if (!sliceResult) return;
     setExportBusy(true);
     try {
-      const jobName = (models[0]?.name || 'ad5x_plate').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const jobName = (models.find((m) => m.visible)?.name || models[0]?.name || 'ad5x_plate').replace(
+        /[^a-zA-Z0-9_-]/g,
+        '_'
+      );
       const res = await triggerDesktopOrBrowserDownload({
         fileName: `${jobName}_AD5X.gcode`,
         data: sliceResult.gcode,
@@ -1025,26 +1039,29 @@ export default function App() {
         setTelemetry(res.data);
         setStatusLog(`Conectado ao Z-Mod/Moonraker em ${connection.ip}:${connection.port}.`);
       } else {
+        setTelemetry((prev) => ({ ...prev, online: false, status: 'offline' }));
         setStatusLog(`Erro Moonraker: ${res.error ?? 'Sem resposta'}`);
       }
     } else {
       const res = await window.electronAPI.getAD5XDetail({
         ip: connection.ip,
+        port: connection.port,
         serialNumber: connection.serialNumber,
         checkCode: connection.checkCode,
       });
       if (res.ok && res.data) {
         setTelemetry(res.data);
         setStatusLog(
-          `Conectado à AD5X Stock (${connection.ip}:8898) • Atualizado às ${new Date().toLocaleTimeString('pt-BR')}`
+          `Conectado à AD5X Stock (${connection.ip}:${connection.port || 8898}) • Atualizado às ${new Date().toLocaleTimeString('pt-BR')}`
         );
       } else {
-        // Fallback to TCP 8899 when port 8898 is closed
+        // Fallback to TCP 8899 when Stock LAN HTTP is closed
         const tcpRes = await window.electronAPI.getTcp8899Telemetry(connection.ip);
         if (tcpRes.ok && tcpRes.data) {
           setTelemetry(tcpRes.data);
           setStatusLog(`Conectado via fallback TCP 8899 (${connection.ip}). Ative Modo LAN p/ porta 8898 ou instale Z-Mod (:7125).`);
         } else {
+          setTelemetry((prev) => ({ ...prev, online: false, status: 'offline' }));
           setStatusLog(`Erro AD5X Stock: ${res.error ?? 'Verifique IP, Serial e Check Code'}`);
         }
       }
@@ -1063,17 +1080,149 @@ export default function App() {
   const handleSendMoonrakerMacro = useCallback(
     async (script: string) => {
       if (connection.simulationMode) {
-        setStatusLog(`[Simulação Z-Mod] Macro executada: ${script}`);
-        showToast(`Macro simulada: ${script}`);
+        setStatusLog(`[Simulação ${connection.protocol === 'moonraker_7125' ? 'Z-Mod' : 'TCP 8899'}] Comando executado: ${script}`);
+        showToast(`Comando simulado: ${script}`);
         return;
       }
       if (!window.electronAPI) return;
-      const res = await window.electronAPI.sendMoonrakerGcode(connection.ip, script, connection.port || 7125);
-      setStatusLog(res.message);
-      showToast(res.message, res.ok ? 'ok' : 'err');
+      if (connection.protocol === 'stock_8898') {
+        const res = await window.electronAPI.sendTcp8899Gcode(connection.ip, script);
+        setStatusLog(res.message);
+        showToast(res.message.slice(0, 90), res.ok ? 'ok' : 'err');
+      } else {
+        const res = await window.electronAPI.sendMoonrakerGcode(connection.ip, script, connection.port || 7125);
+        setStatusLog(res.message);
+        showToast(res.message, res.ok ? 'ok' : 'err');
+      }
     },
     [connection, showToast]
   );
+
+  const handleSetTemperature = useCallback(
+    async (targets: { nozzle?: number; bed?: number }) => {
+      if (connection.simulationMode) {
+        setTelemetry((prev) => ({
+          ...prev,
+          nozzleTarget: targets.nozzle ?? prev.nozzleTarget,
+          bedTarget: targets.bed ?? prev.bedTarget,
+          status: (targets.nozzle ?? 0) > 0 || (targets.bed ?? 0) > 0 ? 'heating' : prev.status === 'heating' ? 'idle' : prev.status,
+        }));
+        const msg = `[Simulação] Temp ajustada: Bico ${targets.nozzle ?? '—'}°C / Mesa ${targets.bed ?? '—'}°C`;
+        setStatusLog(msg);
+        showToast(msg);
+        return;
+      }
+      if (!window.electronAPI) return;
+      if (connection.protocol === 'moonraker_7125') {
+        const cmds: string[] = [];
+        if (targets.nozzle !== undefined) cmds.push(`M104 S${Math.max(0, Math.round(targets.nozzle))}`);
+        if (targets.bed !== undefined) cmds.push(`M140 S${Math.max(0, Math.round(targets.bed))}`);
+        const res = await window.electronAPI.sendMoonrakerGcode(
+          connection.ip,
+          cmds.join('\n'),
+          connection.port || 7125
+        );
+        setStatusLog(res.message);
+        showToast(res.message, res.ok ? 'ok' : 'err');
+      } else {
+        const res = await window.electronAPI.setAD5XTemperature(
+          {
+            ip: connection.ip,
+            port: connection.port,
+            serialNumber: connection.serialNumber,
+            checkCode: connection.checkCode,
+          },
+          targets
+        );
+        setStatusLog(res.message);
+        showToast(res.message, res.ok ? 'ok' : 'err');
+      }
+    },
+    [connection, showToast]
+  );
+
+  const handleHomeAxes = useCallback(async () => {
+    if (connection.simulationMode) {
+      setStatusLog('[Simulação] Home (G28) concluído.');
+      showToast('Home (G28) simulado!');
+      return;
+    }
+    if (!window.electronAPI) return;
+    if (connection.protocol === 'moonraker_7125') {
+      const res = await window.electronAPI.sendMoonrakerGcode(connection.ip, 'G28', connection.port || 7125);
+      setStatusLog(res.message);
+      showToast(res.message, res.ok ? 'ok' : 'err');
+    } else {
+      const res = await window.electronAPI.homeAD5X({
+        ip: connection.ip,
+        port: connection.port,
+        serialNumber: connection.serialNumber,
+        checkCode: connection.checkCode,
+      });
+      setStatusLog(res.message);
+      showToast(res.message, res.ok ? 'ok' : 'err');
+    }
+  }, [connection, showToast]);
+
+  const handleIfsBayAction = useCallback(
+    async (action: 'load' | 'unload' | 'cancel', slotId: 1 | 2 | 3 | 4) => {
+      if (connection.simulationMode) {
+        setTelemetry((prev) => ({
+          ...prev,
+          ifsBays: prev.ifsBays.map((b) => ({
+            ...b,
+            active: action === 'load' ? b.slotId === slotId : action === 'unload' && b.slotId === slotId ? false : b.active,
+          })),
+        }));
+        const msg = `[Simulação] IFS Bay ${slotId}: ${action}`;
+        setStatusLog(msg);
+        showToast(msg);
+        return;
+      }
+      if (!window.electronAPI) return;
+      if (connection.protocol === 'moonraker_7125') {
+        const script =
+          action === 'load' ? `COLOR INDEX=${slotId - 1}` : action === 'unload' ? 'CUT_FILAMENT' : 'CANCEL_PRINT';
+        const res = await window.electronAPI.sendMoonrakerGcode(connection.ip, script, connection.port || 7125);
+        setStatusLog(res.message);
+        showToast(res.message, res.ok ? 'ok' : 'err');
+      } else {
+        const res = await window.electronAPI.controlAD5XIfs(
+          {
+            ip: connection.ip,
+            port: connection.port,
+            serialNumber: connection.serialNumber,
+            checkCode: connection.checkCode,
+          },
+          action,
+          slotId
+        );
+        setStatusLog(res.message);
+        showToast(res.message, res.ok ? 'ok' : 'err');
+      }
+    },
+    [connection, showToast]
+  );
+
+  const handleSyncIfsFromPrinter = useCallback(() => {
+    const knownMats = new Set<string>(['PLA', 'HS-PLA', 'PLA-Silk', 'PLA-CF', 'PETG', 'TPU-64D', 'ABS', 'ASA']);
+    setSlots((prev) =>
+      prev.map((slot) => {
+        const bay = telemetry.ifsBays.find((b) => b.slotId === slot.slotId);
+        if (!bay || !bay.loaded) return slot;
+        const normalizedMat = knownMats.has(bay.materialName)
+          ? (bay.materialName as IfsSlot['material'])
+          : slot.material;
+        return {
+          ...slot,
+          colorHex: bay.colorHex || slot.colorHex,
+          material: normalizedMat,
+          name: `Bay ${bay.slotId} (${bay.materialName})`,
+        };
+      })
+    );
+    showToast('Canais IFS C1–C4 sincronizados com as baias físicas da AD5X!');
+  }, [telemetry.ifsBays, showToast]);
 
   const handleAnalyzeCameraSnapshot = useCallback(
     async (base64Jpeg: string, modeLabel: string): Promise<string> => {
@@ -1175,6 +1324,7 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         const res = await window.electronAPI.sendAD5XControl(
           {
             ip: connection.ip,
+            port: connection.port,
             serialNumber: connection.serialNumber,
             checkCode: connection.checkCode,
           },
@@ -1193,7 +1343,10 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         return;
       }
 
-      const jobName = `${(models[0]?.name || 'ad5x_job').replace(/[^a-zA-Z0-9_-]/g, '_')}.gcode.3mf`;
+      const jobName = `${(models.find((m) => m.visible)?.name || models[0]?.name || 'ad5x_job').replace(
+        /[^a-zA-Z0-9_-]/g,
+        '_'
+      )}.gcode.3mf`;
       const bytes =
         sliceResult.orca3mfBytes ??
         (await buildAD5XGcode3mf({
@@ -1207,6 +1360,22 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         }));
 
       const primarySlot = slots[sliceResult.usedSlots[0] ?? 0] ?? slots[0];
+      const recordJob = (status: PrintJobRecord['status']) => {
+        setJobHistory((prev) => [
+          {
+            id: `job_${Date.now()}`,
+            fileName: jobName,
+            startedAt: new Date().toLocaleTimeString('pt-BR'),
+            firmwareMode,
+            status,
+            weightGrams: sliceResult.totalWeightGrams,
+            savedPurgeGrams: sliceResult.savedPurgeGrams,
+            filamentChanges: sliceResult.filamentChanges,
+            durationLabel: `${Math.round(sliceResult.estimatedTimeSeconds / 60)} min`,
+          },
+          ...prev,
+        ]);
+      };
 
       if (connection.simulationMode || !window.electronAPI) {
         setTelemetry((prev) => ({
@@ -1221,22 +1390,9 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
           currentLayer: printNow ? 1 : 0,
           totalLayers: sliceResult.totalLayers,
           progress: printNow ? 2 : 0,
-          fanSpeedPercent: printNow ? 0 : 0,
+          fanSpeedPercent: 0,
         }));
-        setJobHistory((prev) => [
-          {
-            id: `job_${Date.now()}`,
-            fileName: jobName,
-            startedAt: new Date().toLocaleTimeString('pt-BR'),
-            firmwareMode,
-            status: printNow ? 'printing' : 'completed',
-            weightGrams: sliceResult.totalWeightGrams,
-            savedPurgeGrams: sliceResult.savedPurgeGrams,
-            filamentChanges: sliceResult.filamentChanges,
-            durationLabel: `${Math.round(sliceResult.estimatedTimeSeconds / 60)} min`,
-          },
-          ...prev,
-        ]);
+        recordJob(printNow ? 'printing' : 'completed');
         setActiveTab('device');
         setStatusLog(
           printNow
@@ -1257,6 +1413,11 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         });
         setStatusLog(res.message);
         showToast(res.message, res.ok ? 'ok' : 'err');
+        if (res.ok) {
+          recordJob(printNow ? 'printing' : 'completed');
+          setActiveTab('device');
+          void handleRefreshTelemetry();
+        }
       } else {
         const materialMappings = sliceResult.usedSlots.map((toolIdx) => {
           const s = slots[toolIdx];
@@ -1273,6 +1434,7 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         const res = await window.electronAPI.uploadAndPrintAD5X({
           config: {
             ip: connection.ip,
+            port: connection.port,
             serialNumber: connection.serialNumber,
             checkCode: connection.checkCode,
           },
@@ -1287,9 +1449,26 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         });
         setStatusLog(res.message);
         showToast(res.message, res.ok ? 'ok' : 'err');
+        if (res.ok) {
+          recordJob(printNow ? 'printing' : 'completed');
+          setActiveTab('device');
+          void handleRefreshTelemetry();
+        }
       }
     },
-    [sliceResult, models, slots, process, flush, nozzleSize, firmwareMode, connection, telemetry.ifsBays, showToast]
+    [
+      sliceResult,
+      models,
+      slots,
+      process,
+      flush,
+      nozzleSize,
+      firmwareMode,
+      connection,
+      telemetry.ifsBays,
+      handleRefreshTelemetry,
+      showToast,
+    ]
   );
 
   // Open-Source Agent chat handler
@@ -1581,6 +1760,10 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
             onRefreshTelemetry={handleRefreshTelemetry}
             onSendControl={handleSendControl}
             onSendMoonrakerMacro={handleSendMoonrakerMacro}
+            onSetTemperature={(t) => void handleSetTemperature(t)}
+            onHomeAxes={() => void handleHomeAxes()}
+            onIfsBayAction={(action, slotId) => void handleIfsBayAction(action, slotId)}
+            onSyncIfsFromPrinter={handleSyncIfsFromPrinter}
             onSendSlicedPrint={handleSendSlicedPrint}
             onAnalyzeCameraSnapshot={handleAnalyzeCameraSnapshot}
             firmwareMode={firmwareMode}
@@ -1619,7 +1802,7 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         {/* Toast Notification */}
         {toast && (
           <div
-            className={`fixed bottom-16 left-1/2 -translate-x-1/2 max-w-md px-3.5 py-2 rounded-lg shadow-2xl border text-[12px] font-medium flex items-center gap-2 z-50 pointer-events-none ${
+            className={`fixed bottom-24 left-1/2 -translate-x-1/2 max-w-md px-3.5 py-2 rounded-lg shadow-2xl border text-[12px] font-medium flex items-center gap-2 z-50 pointer-events-none ${
               toast.type === 'ok'
                 ? 'bg-[#16221c]/95 border-[#00b36b]/60 text-[#34d399]'
                 : 'bg-[#2a1618]/95 border-[#ef4444]/60 text-[#fca5a5]'

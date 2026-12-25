@@ -4,6 +4,8 @@ import net from 'net';
 
 export interface AD5XConnectionConfig {
   ip: string;
+  port?: number;
+  tcpPort?: number;
   serialNumber: string;
   checkCode: string;
 }
@@ -67,14 +69,15 @@ function postJson8898(
   ip: string,
   path: string,
   payload: Record<string, unknown>,
-  timeoutMs = 5000
+  timeoutMs = 5000,
+  port = 8898
 ): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(payload);
     const req = http.request(
       {
         hostname: ip,
-        port: 8898,
+        port,
         path,
         method: 'POST',
         timeout: timeoutMs,
@@ -100,7 +103,7 @@ function postJson8898(
 
     req.on('timeout', () => {
       req.destroy();
-      reject(new Error(`Tempo limite esgotado ao conectar em ${ip}:8898`));
+      reject(new Error(`Tempo limite esgotado ao conectar em ${ip}:${port}`));
     });
     req.on('error', (err) => reject(err));
     req.write(body);
@@ -111,14 +114,19 @@ function postJson8898(
 function parseIfsBays(detail: Record<string, unknown>): AD5XIfsBayTelemetry[] {
   const matlInfo = detail.matlStationInfo as Record<string, unknown> | undefined;
   const rawSlots = (matlInfo?.slotInfos ?? detail.slotInfos) as Array<Record<string, unknown>> | undefined;
-  const currentSlot = Number(matlInfo?.currentSlot ?? 0);
+  const currentSlot = Number(matlInfo?.currentSlot || matlInfo?.currentLoadSlot || 0);
 
   if (Array.isArray(rawSlots) && rawSlots.length > 0) {
     return [1, 2, 3, 4].map((slotId) => {
       const match = rawSlots.find((s) => Number(s.slotId ?? s.id) === slotId) ?? rawSlots[slotId - 1];
       const hasFilament = Boolean(match?.hasFilament ?? match?.loaded ?? (match?.materialName && match.materialName !== ''));
-      const rawColor = String(match?.materialColor ?? match?.color ?? '#64748b');
-      const colorHex = rawColor.startsWith('#') ? rawColor : `#${rawColor.replace(/^0x/, '').slice(0, 6) || '64748b'}`;
+      const rawColor = String(match?.materialColor ?? match?.color ?? '#64748b').split(';')[0].trim();
+      const cleaned = rawColor.replace(/^#/, '').replace(/^0x/i, '');
+      const colorHex = /^[0-9a-fA-F]{6}$/.test(cleaned)
+        ? `#${cleaned.toLowerCase()}`
+        : rawColor.startsWith('#') && rawColor.length >= 4
+          ? rawColor.slice(0, 7)
+          : '#64748b';
       return {
         slotId,
         loaded: hasFilament,
@@ -150,10 +158,16 @@ function mapPrinterStatus(rawStatus: unknown): AD5XTelemetry['status'] {
 }
 
 export async function getAD5XDetail(config: AD5XConnectionConfig): Promise<AD5XTelemetry> {
-  const res = await postJson8898(config.ip, '/detail', {
-    serialNumber: config.serialNumber,
-    checkCode: config.checkCode,
-  });
+  const res = await postJson8898(
+    config.ip,
+    '/detail',
+    {
+      serialNumber: config.serialNumber,
+      checkCode: config.checkCode,
+    },
+    5000,
+    config.port ?? 8898
+  );
 
   if (res.code !== undefined && Number(res.code) !== 0) {
     throw new Error(String(res.message ?? `Erro Flashforge API código ${res.code}`));
@@ -208,11 +222,17 @@ export async function sendAD5XControl(
     args = { status: 'close' };
   }
 
-  const res = await postJson8898(config.ip, '/control', {
-    serialNumber: config.serialNumber,
-    checkCode: config.checkCode,
-    payload: { cmd, args },
-  });
+  const res = await postJson8898(
+    config.ip,
+    '/control',
+    {
+      serialNumber: config.serialNumber,
+      checkCode: config.checkCode,
+      payload: { cmd, args },
+    },
+    5000,
+    config.port ?? 8898
+  );
 
   const ok = res.code === undefined || Number(res.code) === 0;
   return {
@@ -221,33 +241,189 @@ export async function sendAD5XControl(
   };
 }
 
+/**
+ * Sends `temperatureCtl_cmd` to AD5X Stock API.
+ * Per spec: 0°C -> -100 (heater off), omitted/undefined -> -200 (no change).
+ */
+export async function setAD5XTemperature(
+  config: AD5XConnectionConfig,
+  targets: { nozzle?: number; bed?: number }
+): Promise<{ ok: boolean; message: string }> {
+  const rightNozzle =
+    targets.nozzle === undefined ? -200 : targets.nozzle <= 0 ? -100 : Math.min(300, Math.round(targets.nozzle));
+  const platform =
+    targets.bed === undefined ? -200 : targets.bed <= 0 ? -100 : Math.min(110, Math.round(targets.bed));
+
+  const res = await postJson8898(
+    config.ip,
+    '/control',
+    {
+      serialNumber: config.serialNumber,
+      checkCode: config.checkCode,
+      payload: {
+        cmd: 'temperatureCtl_cmd',
+        args: {
+          platform,
+          rightNozzle,
+          leftNozzle: -200,
+          chamber: -200,
+        },
+      },
+    },
+    5000,
+    config.port ?? 8898
+  );
+
+  const ok = res.code === undefined || Number(res.code) === 0;
+  return {
+    ok,
+    message: ok
+      ? `Temperatura AD5X ajustada (Bico: ${targets.nozzle ?? '—'}°C, Mesa: ${targets.bed ?? '—'}°C).`
+      : String(res.message ?? 'Falha ao ajustar temperatura na AD5X.'),
+  };
+}
+
+export async function homeAD5X(config: AD5XConnectionConfig): Promise<{ ok: boolean; message: string }> {
+  const res = await postJson8898(
+    config.ip,
+    '/control',
+    {
+      serialNumber: config.serialNumber,
+      checkCode: config.checkCode,
+      payload: { cmd: 'homingCtrl_cmd', args: {} },
+    },
+    8000,
+    config.port ?? 8898
+  );
+  const ok = res.code === undefined || Number(res.code) === 0;
+  return {
+    ok,
+    message: ok ? 'Comando Home (G28) enviado para AD5X.' : String(res.message ?? 'Falha ao executar Home.'),
+  };
+}
+
+export async function controlAD5XIfs(
+  config: AD5XConnectionConfig,
+  action: 'load' | 'unload' | 'cancel',
+  slot: 1 | 2 | 3 | 4
+): Promise<{ ok: boolean; message: string }> {
+  const actionCode = action === 'load' ? 0 : action === 'unload' ? 1 : 2;
+  const res = await postJson8898(
+    config.ip,
+    '/control',
+    {
+      serialNumber: config.serialNumber,
+      checkCode: config.checkCode,
+      payload: {
+        cmd: 'ms_cmd',
+        args: { action: actionCode, slot },
+      },
+    },
+    8000,
+    config.port ?? 8898
+  );
+  const ok = res.code === undefined || Number(res.code) === 0;
+  return {
+    ok,
+    message: ok
+      ? `IFS Bay ${slot}: comando "${action}" enviado.`
+      : String(res.message ?? `Falha ao controlar IFS Bay ${slot}.`),
+  };
+}
+
+export async function configureAD5XIfsSlot(
+  config: AD5XConnectionConfig,
+  slot: 1 | 2 | 3 | 4,
+  materialName: string,
+  colorHex: string
+): Promise<{ ok: boolean; message: string }> {
+  const res = await postJson8898(
+    config.ip,
+    '/control',
+    {
+      serialNumber: config.serialNumber,
+      checkCode: config.checkCode,
+      payload: {
+        cmd: 'msConfig_cmd',
+        args: { slot, mt: materialName, rgb: colorHex },
+      },
+    },
+    5000,
+    config.port ?? 8898
+  );
+  const ok = res.code === undefined || Number(res.code) === 0;
+  return {
+    ok,
+    message: ok
+      ? `IFS Bay ${slot} configurado (${materialName} ${colorHex}).`
+      : String(res.message ?? `Falha ao configurar IFS Bay ${slot}.`),
+  };
+}
+
+export async function listAD5XFiles(
+  config: AD5XConnectionConfig
+): Promise<{ ok: boolean; files: string[]; error?: string }> {
+  try {
+    const res = await postJson8898(
+      config.ip,
+      '/gcodeList',
+      {
+        serialNumber: config.serialNumber,
+        checkCode: config.checkCode,
+      },
+      5000,
+      config.port ?? 8898
+    );
+    if (res.code !== undefined && Number(res.code) !== 0) {
+      return { ok: false, files: [], error: String(res.message ?? `Código ${res.code}`) };
+    }
+    const rawList = (res.gcodeList ?? res.files ?? []) as Array<string | { name?: string; fileName?: string }>;
+    const files = Array.isArray(rawList)
+      ? rawList.map((item) => (typeof item === 'string' ? item : String(item?.fileName ?? item?.name ?? ''))).filter(Boolean)
+      : [];
+    return { ok: true, files };
+  } catch (err) {
+    return { ok: false, files: [], error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 export async function uploadAndPrintAD5X(reqData: AD5XUploadRequest): Promise<{ ok: boolean; message: string }> {
   const { config, fileName, fileBuffer, printNow, levelingBeforePrint, flowCalibration, useMatlStation, gcodeToolCnt, materialMappings } = reqData;
 
   const encodedMappings = Buffer.from(JSON.stringify(materialMappings), 'utf-8').toString('base64');
+  const boundary = `----BambOrcaAD5X${Date.now()}`;
+  const safeFileName = fileName.replace(/["\r\n]/g, '_');
+  const partHead = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="gcodeFile"; filename="${safeFileName}"\r\n` +
+      `Content-Type: application/octet-stream\r\n\r\n`,
+    'utf-8'
+  );
+  const partTail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf-8');
+  const multipartBody = Buffer.concat([partHead, fileBuffer, partTail]);
 
   const uploadRes = await new Promise<Record<string, unknown>>((resolve, reject) => {
     const req = http.request(
       {
         hostname: config.ip,
-        port: 8898,
+        port: config.port ?? 8898,
         path: '/uploadGcode',
         method: 'POST',
         timeout: 60000,
         headers: {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': fileBuffer.length,
+          'Content-Type': `multipart/form-data; boundary=${boundary}`,
+          'Content-Length': multipartBody.length,
           serialNumber: config.serialNumber,
           checkCode: config.checkCode,
           fileSize: String(fileBuffer.length),
-          printNow: String(printNow),
-          levelingBeforePrint: String(levelingBeforePrint),
-          flowCalibration: String(flowCalibration),
-          useMatlStation: String(useMatlStation),
-          gcodeToolCnt: String(gcodeToolCnt),
+          printNow: String(Boolean(printNow)).toLowerCase(),
+          levelingBeforePrint: String(Boolean(levelingBeforePrint)).toLowerCase(),
+          flowCalibration: String(Boolean(flowCalibration)).toLowerCase(),
+          firstLayerInspection: 'false',
+          timeLapseVideo: 'false',
+          useMatlStation: String(Boolean(useMatlStation)).toLowerCase(),
+          gcodeToolCnt: String(Math.max(1, Math.min(4, gcodeToolCnt))),
           materialMappings: encodedMappings,
-          'Content-Disposition': `attachment; filename="${encodeURIComponent(fileName)}"`,
-          fileName: encodeURIComponent(fileName),
         },
       },
       (res) => {
@@ -273,7 +449,7 @@ export async function uploadAndPrintAD5X(reqData: AD5XUploadRequest): Promise<{ 
       reject(new Error('Tempo limite esgotado durante envio do arquivo para a AD5X.'));
     });
     req.on('error', (err) => reject(err));
-    req.write(fileBuffer);
+    req.write(multipartBody);
     req.end();
   });
 
@@ -292,13 +468,13 @@ export async function uploadAndPrintAD5X(reqData: AD5XUploadRequest): Promise<{ 
   };
 }
 
-export function queryTcp8899(ip: string, command = '~M115\r\n', timeoutMs = 3000): Promise<string> {
+export function queryTcp8899(ip: string, command = '~M115\r\n', timeoutMs = 3000, tcpPort = 8899): Promise<string> {
   return new Promise((resolve, reject) => {
     const socket = new net.Socket();
     let output = '';
 
     socket.setTimeout(timeoutMs);
-    socket.connect(8899, ip, () => {
+    socket.connect(tcpPort, ip, () => {
       socket.write(command);
     });
 
@@ -312,10 +488,26 @@ export function queryTcp8899(ip: string, command = '~M115\r\n', timeoutMs = 3000
     socket.on('close', () => resolve(output.trim()));
     socket.on('timeout', () => {
       socket.destroy();
-      reject(new Error(`Sem resposta TCP na porta 8899 (${ip})`));
+      reject(new Error(`Sem resposta TCP na porta ${tcpPort} (${ip})`));
     });
     socket.on('error', (err) => reject(err));
   });
+}
+
+export async function sendTcp8899Gcode(
+  ip: string,
+  rawCmd: string,
+  tcpPort = 8899
+): Promise<{ ok: boolean; message: string }> {
+  const trimmed = rawCmd.trim();
+  if (!trimmed) return { ok: false, message: 'Comando vazio.' };
+  const formatted = `${trimmed.startsWith('~') ? trimmed : `~${trimmed}`}\r\n`;
+  try {
+    const output = await queryTcp8899(ip, formatted, 4000, tcpPort);
+    return { ok: true, message: output || `Comando TCP enviado: ${trimmed}` };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 function checkTcpPort(ip: string, port: number, timeoutMs = 1600): Promise<boolean> {
@@ -359,13 +551,13 @@ export async function scanPrinterPorts(ip: string): Promise<PortScanResult[]> {
 }
 
 /**
- * Fallback telemetry over legacy TCP 8899 (~M105 + ~M27 + ~M119) when Stock LAN HTTP 8898 is closed.
+ * Fallback telemetry over legacy TCP 8899 (~M105 + ~M27) when Stock LAN HTTP 8898 is closed.
  */
-export async function getTcp8899Telemetry(ip: string): Promise<AD5XTelemetry> {
-  const m105 = await queryTcp8899(ip, '~M105\r\n', 2500);
+export async function getTcp8899Telemetry(ip: string, tcpPort = 8899): Promise<AD5XTelemetry> {
+  const m105 = await queryTcp8899(ip, '~M105\r\n', 2500, tcpPort);
   let m27 = '';
   try {
-    m27 = await queryTcp8899(ip, '~M27\r\n', 2500);
+    m27 = await queryTcp8899(ip, '~M27\r\n', 2500, tcpPort);
   } catch {
     // ignore
   }

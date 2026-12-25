@@ -155,10 +155,8 @@ export async function exportModelsToMulticolor3MF(
         if (hitBand) triSlot = hitBand.slotIndex;
       }
 
-      const paintAttr =
-        triSlot !== model.slotIndex ? ` paint_color="${encodeOrcaPaintColor(triSlot)}"` : '';
       trianglesXml.push(
-        `          <triangle v1="${triVerts[0]}" v2="${triVerts[1]}" v3="${triVerts[2]}"${paintAttr}/>`
+        `          <triangle v1="${triVerts[0]}" v2="${triVerts[1]}" v3="${triVerts[2]}" paint_color="${encodeOrcaPaintColor(triSlot)}"/>`
       );
     }
 
@@ -192,7 +190,9 @@ ${trianglesXml.join('\n')}
 
   const modelXml = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021">
-  <metadata name="Application">FF-AD5X BambOrca Slicer</metadata>
+  <metadata name="Application">BambuStudio-2.3.4</metadata>
+  <metadata name="BambuStudio:3mfVersion">1</metadata>
+  <metadata name="slic3rpe:MmPaintingVersion">1</metadata>
   <resources>
 ${objectXmlChunks.join('\n')}
   </resources>

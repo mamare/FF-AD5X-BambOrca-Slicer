@@ -23,6 +23,7 @@ import {
   applyRegionsToFaceSlotMap,
   autoSegmentMesh,
   buildPlateSummaryFromRegions,
+  exportModelToColoredPLY,
   extractRegionsToMultipartModels,
   planMultiColorPlates,
   projectReferenceImageColors,
@@ -39,7 +40,7 @@ import type {
 } from '../types/slicer';
 
 export interface ExtractMultipartOptions {
-  syncColorsHex?: string[];
+  syncColorsHex?: Array<string | null>;
   sliceAfter?: boolean;
   isolateFirstPlate?: boolean;
 }
@@ -60,8 +61,8 @@ interface AutoSegmentPanelProps {
     modeLabel: string,
     options?: ExtractMultipartOptions
   ) => void;
-  onSyncPlateColorsToIfs: (colorsHex: string[]) => void;
-  onSyncAndSliceCurrent: (colorsHex: string[]) => void;
+  onSyncPlateColorsToIfs: (colorsHex: Array<string | null>) => void;
+  onSyncAndSliceCurrent: (colorsHex: Array<string | null>) => void;
   onToast: (text: string, type?: 'ok' | 'err') => void;
 }
 
@@ -160,7 +161,9 @@ export function AutoSegmentPanel({
         setGpuHealth(res);
       } else {
         const base = (aiSettings.endpointUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
-        const res = await fetch(`${base}/health`);
+        const headers: Record<string, string> = {};
+        if (aiSettings.apiKey?.trim()) headers.Authorization = `Bearer ${aiSettings.apiKey.trim()}`;
+        const res = await fetch(`${base}/health`, { headers });
         if (res.ok) {
           const data = (await res.json()) as AiSegmenterHealth;
           setGpuHealth({ ...data, online: true });
@@ -287,35 +290,81 @@ export function AutoSegmentPanel({
     setRunning(true);
     try {
       if (requestedMethod === 'neural_gpu') {
-        const stlBytes = exportModelsToBinarySTL([model]);
+        const hasRgb = Boolean(model.triangleColorsRgb && model.triangleColorsRgb.length >= model.triangleCount * 3);
+        const payloadBytes = hasRgb ? exportModelToColoredPLY(model) : exportModelsToBinarySTL([model]);
+        const payloadName = hasRgb ? `${model.name}.ply` : `${model.name}.stl`;
+
+        let res: {
+          ok: boolean;
+          backendUsed?: string;
+          elapsedMs?: number;
+          regions?: SegmentedRegion[];
+          faceSlotMap?: Record<number, 0 | 1 | 2 | 3>;
+          error?: string;
+        };
+
         if (window.electronAPI?.runAiMeshSegmentation) {
-          const res = await window.electronAPI.runAiMeshSegmentation({
+          res = await window.electronAPI.runAiMeshSegmentation({
             endpointUrl: aiSettings.endpointUrl,
             apiKey: aiSettings.apiKey,
-            modelBytes: stlBytes,
-            fileName: `${model.name}.stl`,
+            modelBytes: payloadBytes,
+            fileName: payloadName,
             numParts: targetParts,
             numIfsColors: maxColorsPerPlate,
             backend: aiSettings.backend,
           });
-          if (res.ok && res.regions && res.regions.length > 0) {
+        } else {
+          try {
+            const base = (aiSettings.endpointUrl || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+            const form = new FormData();
+            const copy = new Uint8Array(payloadBytes.byteLength);
+            copy.set(payloadBytes);
+            form.append('file', new Blob([copy.buffer], { type: 'application/octet-stream' }), payloadName);
+            form.append('num_parts', String(targetParts));
+            form.append('num_ifs_colors', String(maxColorsPerPlate));
+            form.append('backend', aiSettings.backend || 'auto');
+            const headers: Record<string, string> = {};
+            if (aiSettings.apiKey?.trim()) headers.Authorization = `Bearer ${aiSettings.apiKey.trim()}`;
+            const resp = await fetch(`${base}/segment`, { method: 'POST', headers, body: form });
+            if (!resp.ok) {
+              res = { ok: false, error: `HTTP ${resp.status}` };
+            } else {
+              res = (await resp.json()) as typeof res;
+            }
+          } catch (err) {
+            res = { ok: false, error: err instanceof Error ? err.message : 'Worker offline' };
+          }
+        }
+
+        if (res.ok && res.regions && res.regions.length > 0) {
+          const validRegions = res.regions
+            .map((r) => ({
+              ...r,
+              assignedSlot: Math.max(0, Math.min(3, r.assignedSlot ?? 0)) as 0 | 1 | 2 | 3,
+              triangleIndices: Array.isArray(r.triangleIndices)
+                ? r.triangleIndices.filter((ti) => Number.isInteger(ti) && ti >= 0 && ti < model.triangleCount)
+                : [],
+            }))
+            .filter((r) => r.triangleIndices.length > 0);
+
+          if (validRegions.length > 0) {
             onUpdateModel(model.id, {
-              segmentedRegions: res.regions,
-              faceSlotMap: res.faceSlotMap ?? applyRegionsToFaceSlotMap(res.regions),
+              segmentedRegions: validRegions,
+              faceSlotMap: applyRegionsToFaceSlotMap(validRegions),
             });
             onColorViewModeChange('real_colors');
             setStep(2);
             onToast(
-              `IA GPU (${res.backendUsed ?? 'CUDA'}) detectou ${res.regions.length} partes em ${res.elapsedMs ?? 0}ms!`
+              `IA GPU (${res.backendUsed ?? 'CUDA'}) detectou ${validRegions.length} partes em ${res.elapsedMs ?? 0}ms!`
             );
             return;
           }
+          onToast('Worker GPU retornou índices incompatíveis. Usando motor embutido...', 'err');
+        } else {
           onToast(
             `Worker GPU offline (${res.error ?? 'inicie install_rtx3060.bat'}). Usando motor embutido...`,
             'err'
           );
-        } else {
-          onToast('Worker GPU requer o app desktop (.exe). Usando motor embutido...', 'err');
         }
       }
 
@@ -751,6 +800,14 @@ export function AutoSegmentPanel({
                         placeholder="http://127.0.0.1:8765"
                         className="w-full bg-[#131519] border border-[#323846] rounded px-2 py-1 font-mono-num text-white"
                       />
+                      <input
+                        type="password"
+                        value={aiSettings.apiKey}
+                        onChange={(e) => onUpdateAiSettings({ apiKey: e.target.value })}
+                        placeholder="API Key (opcional — Cloud GPU)"
+                        aria-label="API Key do Worker GPU"
+                        className="w-full bg-[#131519] border border-[#323846] rounded px-2 py-1 font-mono-num text-white"
+                      />
                       <div className="grid grid-cols-2 gap-1.5">
                         <select
                           value={aiSettings.backend}
@@ -896,7 +953,7 @@ export function AutoSegmentPanel({
                     </div>
                   </div>
                   <button
-                    onClick={() => onSyncPlateColorsToIfs(p.colorsHex)}
+                    onClick={() => onSyncPlateColorsToIfs(p.slotColors)}
                     className="px-2.5 py-1.5 rounded-md bg-[#252b38] hover:bg-[#313a4b] border border-[#3a4356] text-[#7dd3fc] text-[10px] font-semibold shrink-0 cursor-pointer"
                   >
                     Aplicar no IFS
@@ -1006,7 +1063,7 @@ export function AutoSegmentPanel({
                   </div>
                   <button
                     onClick={() => {
-                      onSyncAndSliceCurrent(plateSummary[0]?.colorsHex ?? []);
+                      onSyncAndSliceCurrent(plateSummary[0]?.slotColors ?? []);
                       onClose();
                     }}
                     className="w-full py-2.5 rounded-lg bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] font-bold text-[12px] flex items-center justify-center gap-1.5 cursor-pointer"
@@ -1044,7 +1101,7 @@ export function AutoSegmentPanel({
                   <button
                     onClick={() =>
                       handleExtract('by_plate_group', {
-                        syncColorsHex: plateSummary[0]?.colorsHex,
+                        syncColorsHex: plateSummary[0]?.slotColors,
                         sliceAfter: true,
                         isolateFirstPlate: true,
                       })

@@ -74,6 +74,53 @@ export async function getMoonrakerDetail(ip: string, port = 7125): Promise<AD5XT
           ? 'error'
           : 'idle';
 
+  let ifsBays: AD5XTelemetry['ifsBays'] = [1, 2, 3, 4].map((slotId) => ({
+    slotId,
+    loaded: true,
+    materialName: 'PLA',
+    colorHex: ['#00b36b', '#f8fafc', '#18181b', '#f97316'][slotId - 1],
+    active: slotId === 1,
+  }));
+
+  try {
+    const svRes = await requestMoonraker(
+      ip,
+      port,
+      'GET',
+      '/printer/objects/query?save_variables',
+      undefined,
+      'application/json',
+      2500
+    );
+    if (svRes.status >= 200 && svRes.status < 300) {
+      const svParsed = JSON.parse(svRes.raw) as {
+        result?: { status?: { save_variables?: { variables?: Record<string, unknown> } } };
+      };
+      const vars = svParsed.result?.status?.save_variables?.variables ?? {};
+      const activeTool = Number(vars.current_tool ?? vars.active_slot ?? vars.ifs_current_slot ?? 1);
+      const parsedBays = [1, 2, 3, 4].map((slotId) => {
+        const rawMat = vars[`ifs_material_${slotId}`] ?? vars[`spool_${slotId}_type`];
+        const rawCol = vars[`ifs_color_${slotId}`] ?? vars[`spool_${slotId}_color`];
+        const colStr = typeof rawCol === 'string' ? rawCol.split(';')[0].trim() : '';
+        const normCol = /^[0-9a-fA-F]{6}$/.test(colStr.replace(/^#/, ''))
+          ? `#${colStr.replace(/^#/, '').toLowerCase()}`
+          : ['#00b36b', '#f8fafc', '#18181b', '#f97316'][slotId - 1];
+        return {
+          slotId,
+          loaded: true,
+          materialName: typeof rawMat === 'string' && rawMat ? rawMat : 'PLA',
+          colorHex: normCol,
+          active: activeTool === slotId,
+        };
+      });
+      if (Object.keys(vars).some((k) => k.startsWith('ifs_') || k.startsWith('spool_'))) {
+        ifsBays = parsedBays;
+      }
+    }
+  } catch {
+    // Graceful fallback when save_variables is unavailable on this Z-Mod build
+  }
+
   return {
     online: true,
     printerName: 'Flashforge AD5X (Z-Mod Klipper)',
@@ -90,13 +137,7 @@ export async function getMoonrakerDetail(ip: string, port = 7125): Promise<AD5XT
     fanSpeedPercent: Math.round(Number(fan.speed ?? 0) * 100),
     ledOn: true,
     cameraStreamUrl: `http://${ip}:8080/?action=stream`,
-    ifsBays: [1, 2, 3, 4].map((slotId) => ({
-      slotId,
-      loaded: true,
-      materialName: 'PLA',
-      colorHex: ['#00b36b', '#f8fafc', '#18181b', '#f97316'][slotId - 1],
-      active: slotId === 1,
-    })),
+    ifsBays,
   };
 }
 

@@ -44,6 +44,12 @@ jobs:
       - name: Typecheck
         run: bun run lint
 
+      - name: Run unit and protocol integration tests
+        run: bun test
+
+      - name: Smoke test embedded OrcaSlicer C++ v2.5.4 CLI (STL + multicolor 3MF)
+        run: bun run scripts/test-orca-cli-windows.ts
+
       - name: Build renderer and Electron main
         run: bun run build && bun run build:electron
 

@@ -270,7 +270,7 @@ export function runBuiltinAD5XAgent(
   });
 
   const summary = sr
-    ? `**Auditoria do Fatiamento Atual**\n- **Camadas:** ${sr.totalLayers} | **Peso:** ${sr.totalWeightGrams}g (R$ ${sr.totalCostBRL.toFixed(2)})\n- **Trocas IFS:** ${sr.filamentChanges} | **Purga:** ${sr.purgeWeightGrams}g | **Economia Anti-Poop:** -${sr.savedPurgeGrams}g\n- **Modo:** ${ctx.firmwareMode === 'stock' ? 'Firmware Stock IFS' : 'Z-Mod + QuickSwap-5X'}`
+    ? `**Auditoria do Fatiamento Atual**\n- **Camadas:** ${sr.totalLayers} | **Peso:** ${sr.totalWeightGrams}g (R$ ${sr.totalCostBRL.toFixed(2)})\n- **Trocas IFS:** ${sr.filamentChanges} | **Purga:** ${sr.purgeWeightGrams}g | **Economia Anti-Poop:** ${sr.savedPurgeGrams}g\n- **Modo:** ${ctx.firmwareMode === 'stock' ? 'Firmware Stock IFS' : 'Z-Mod + QuickSwap-5X'}`
     : `**Auditoria da Mesa AD5X (${ctx.models.length} objeto(s))**\n- Bico **${ctx.nozzleSize} mm**, camada **${ctx.process.layerHeight} mm**, velocidade externa **${ctx.process.outerWallSpeed} mm/s**.\n- Clique em **Fatiar Mesa** para eu analisar o consumo exato de cada canal IFS e a purga.`;
 
   const findingsText =

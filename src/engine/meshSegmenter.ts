@@ -23,6 +23,7 @@ export interface PlatePlanSummary {
   label: string;
   regionIds: number[];
   colorsHex: string[];
+  slotColors: [string | null, string | null, string | null, string | null];
   totalAreaPercent: number;
   isMulticolor: boolean;
 }
@@ -238,44 +239,74 @@ export function planMultiColorPlates(
     return m ? { ...r, plateGroup: m.plateGroup, assignedSlot: m.assignedSlot } : r;
   });
 
-  const plateSummaries: PlatePlanSummary[] = plates.map((p) => ({
-    plateGroup: p.plateGroup,
-    label:
-      plates.length === 1
-        ? `Mesa 1 (Peça Única • ${p.colors.length} ${p.colors.length === 1 ? 'cor' : 'cores'})`
-        : `Parte / Mesa ${p.plateGroup} (${p.colors.length} ${p.colors.length === 1 ? 'cor IFS' : 'cores IFS'})`,
-    regionIds: p.regionIds,
-    colorsHex: p.colors,
-    totalAreaPercent: Number(p.areaPercent.toFixed(1)),
-    isMulticolor: p.colors.length > 1,
-  }));
+  const plateSummaries: PlatePlanSummary[] = plates.map((p) => {
+    const slotColors: [string | null, string | null, string | null, string | null] = [
+      p.colors[0] ?? null,
+      p.colors[1] ?? null,
+      p.colors[2] ?? null,
+      p.colors[3] ?? null,
+    ];
+    return {
+      plateGroup: p.plateGroup,
+      label:
+        plates.length === 1
+          ? `Mesa 1 (Peça Única • ${p.colors.length} ${p.colors.length === 1 ? 'cor' : 'cores'})`
+          : `Parte / Mesa ${p.plateGroup} (${p.colors.length} ${p.colors.length === 1 ? 'cor IFS' : 'cores IFS'})`,
+      regionIds: p.regionIds,
+      colorsHex: slotColors.filter((c): c is string => Boolean(c)),
+      slotColors,
+      totalAreaPercent: Math.min(100, Number(p.areaPercent.toFixed(1))),
+      isMulticolor: p.colors.length > 1,
+    };
+  });
 
   return { regions: nextRegions, plates: plateSummaries };
 }
 
 export function buildPlateSummaryFromRegions(regions: SegmentedRegion[]): PlatePlanSummary[] {
-  const byPlate = new Map<number, { colors: Set<string>; regionIds: number[]; area: number }>();
+  const byPlate = new Map<
+    number,
+    {
+      slotColors: [string | null, string | null, string | null, string | null];
+      slotAreas: [number, number, number, number];
+      regionIds: number[];
+      area: number;
+    }
+  >();
   for (const r of regions) {
     const pg = Math.max(1, r.plateGroup || 1);
+    const slot = Math.max(0, Math.min(3, r.assignedSlot ?? 0)) as 0 | 1 | 2 | 3;
     let entry = byPlate.get(pg);
     if (!entry) {
-      entry = { colors: new Set<string>(), regionIds: [], area: 0 };
+      entry = {
+        slotColors: [null, null, null, null],
+        slotAreas: [-1, -1, -1, -1],
+        regionIds: [],
+        area: 0,
+      };
       byPlate.set(pg, entry);
     }
-    entry.colors.add(r.colorHex);
+    if (entry.slotColors[slot] === null || r.areaPercent > entry.slotAreas[slot]) {
+      entry.slotColors[slot] = r.colorHex;
+      entry.slotAreas[slot] = r.areaPercent;
+    }
     entry.regionIds.push(r.id);
     entry.area += r.areaPercent;
   }
   return Array.from(byPlate.entries())
     .sort((a, b) => a[0] - b[0])
-    .map(([plateGroup, entry]) => ({
-      plateGroup,
-      label: `Parte / Mesa ${plateGroup} (${entry.colors.size} ${entry.colors.size === 1 ? 'cor IFS' : 'cores IFS'})`,
-      regionIds: entry.regionIds,
-      colorsHex: Array.from(entry.colors),
-      totalAreaPercent: Number(entry.area.toFixed(1)),
-      isMulticolor: entry.colors.size > 1,
-    }));
+    .map(([plateGroup, entry]) => {
+      const colorsHex = entry.slotColors.filter((c): c is string => Boolean(c));
+      return {
+        plateGroup,
+        label: `Parte / Mesa ${plateGroup} (${colorsHex.length} ${colorsHex.length === 1 ? 'cor IFS' : 'cores IFS'})`,
+        regionIds: entry.regionIds,
+        colorsHex,
+        slotColors: entry.slotColors,
+        totalAreaPercent: Math.min(100, Number(entry.area.toFixed(1))),
+        isMulticolor: colorsHex.length > 1,
+      };
+    });
 }
 
 export function applyRegionsToFaceSlotMap(regions: SegmentedRegion[]): Record<number, 0 | 1 | 2 | 3> {
@@ -907,16 +938,43 @@ export function extractRegionsToMultipartModels(
   }
 
   const outModels: SceneModel[] = [];
+  const xform = new THREE.Matrix4().compose(
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(model.rotation[0]),
+        THREE.MathUtils.degToRad(model.rotation[1]),
+        THREE.MathUtils.degToRad(model.rotation[2]),
+        'XYZ'
+      )
+    ),
+    new THREE.Vector3(model.scale[0], model.scale[1], model.scale[2])
+  );
+  const tmpV = new THREE.Vector3();
 
   for (const [, grp] of groups.entries()) {
-    const triList: Array<{ origTri: number; slot: 0 | 1 | 2 | 3; regId: number }> = [];
+    const triList: Array<{ origTri: number; rawSlot: 0 | 1 | 2 | 3; regId: number }> = [];
     for (const r of grp.regions) {
       for (const ti of r.triangleIndices) {
         const slot = model.faceSlotMap?.[ti] ?? r.assignedSlot;
-        triList.push({ origTri: ti, slot, regId: r.id });
+        triList.push({ origTri: ti, rawSlot: slot, regId: r.id });
       }
     }
     if (triList.length < 4) continue;
+
+    // Compact distinct slots within this extracted piece into 0..k-1 consistently
+    const seenSlots: number[] = [];
+    for (const r of grp.regions) {
+      if (!seenSlots.includes(r.assignedSlot)) seenSlots.push(r.assignedSlot);
+    }
+    for (const item of triList) {
+      if (!seenSlots.includes(item.rawSlot)) seenSlots.push(item.rawSlot);
+    }
+    seenSlots.sort((a, b) => a - b);
+    const slotRemap = new Map<number, 0 | 1 | 2 | 3>();
+    seenSlots.forEach((origS, idx) => {
+      slotRemap.set(origS, Math.min(3, idx) as 0 | 1 | 2 | 3);
+    });
 
     const positions = new Float32Array(triList.length * 9);
     const rgbOut = origRgb ? new Uint8Array(triList.length * 3) : undefined;
@@ -924,20 +982,24 @@ export function extractRegionsToMultipartModels(
     const newRegMap = new Map<number, number[]>();
 
     for (let newT = 0; newT < triList.length; newT++) {
-      const { origTri, slot, regId } = triList[newT];
+      const { origTri, rawSlot, regId } = triList[newT];
+      const compactedSlot = slotRemap.get(rawSlot) ?? 0;
       const src0 = origTri * 3;
       for (let k = 0; k < 3; k++) {
+        tmpV
+          .set(posAttr.getX(src0 + k), posAttr.getY(src0 + k), posAttr.getZ(src0 + k))
+          .applyMatrix4(xform);
         const dst = (newT * 3 + k) * 3;
-        positions[dst] = posAttr.getX(src0 + k) * model.scale[0];
-        positions[dst + 1] = posAttr.getY(src0 + k) * model.scale[1];
-        positions[dst + 2] = posAttr.getZ(src0 + k) * model.scale[2];
+        positions[dst] = tmpV.x;
+        positions[dst + 1] = tmpV.y;
+        positions[dst + 2] = tmpV.z;
       }
       if (rgbOut && origRgb && origTri * 3 + 2 < origRgb.length) {
         rgbOut[newT * 3] = origRgb[origTri * 3];
         rgbOut[newT * 3 + 1] = origRgb[origTri * 3 + 1];
         rgbOut[newT * 3 + 2] = origRgb[origTri * 3 + 2];
       }
-      faceSlotMap[newT] = slot;
+      faceSlotMap[newT] = compactedSlot;
       let arr = newRegMap.get(regId);
       if (!arr) {
         arr = [];
@@ -952,11 +1014,12 @@ export function extractRegionsToMultipartModels(
     rawGeo.dispose();
 
     const distinctSlots = new Set(Object.values(faceSlotMap));
-    const primarySlot = (grp.regions[0]?.assignedSlot ?? 0) as 0 | 1 | 2 | 3;
+    const primarySlot = slotRemap.get(grp.regions[0]?.assignedSlot ?? 0) ?? 0;
 
     const subRegions: SegmentedRegion[] = grp.regions.map((r, idx) => ({
       ...r,
       id: idx + 1,
+      assignedSlot: slotRemap.get(r.assignedSlot) ?? 0,
       triangleIndices: newRegMap.get(r.id) ?? [],
       plateGroup: grp.plateGroup,
     }));
@@ -1022,10 +1085,10 @@ export function paintSphericalBrush(
 /**
  * Generates per-triangle Vertex Colors (`Uint8Array`) for ANY colorless STL / OBJ / FBX mesh
  * by projecting a 2D reference image (e.g. character concept art / photo) onto the 3D geometry:
- * 1) Automatically estimates background color from image corners and tightly crops the subject silhouette.
- * 2) Projects each triangle centroid along `yawDeg` (default 0° = front view) onto the cropped subject.
+ * 1) Automatically estimates background RGB from 16 evenly spaced border pixels (median RGB).
+ * 2) Tightly crops the subject silhouette and projects rotated+scaled centroids along `yawDeg`.
  * 3) Snaps edge triangles to the nearest foreground pixel so background white/gray never leaks onto the mesh!
- * 4) Runs 2 passes of mesh-adjacency smoothing for clean printable vertex colors ready for N-color segmentation!
+ * 4) Runs 2 passes of mesh-adjacency RGB smoothing (when triCount <= 120k) for clean printable vertex colors!
  */
 export function projectReferenceImageColors(
   model: SceneModel,
@@ -1037,25 +1100,33 @@ export function projectReferenceImageColors(
   const mirrorFlipX = Boolean(options?.mirrorFlipX);
   const bgTol = options?.bgTolerance ?? 28;
 
-  // 1) Estimate background RGB from image corners
-  const cornerCoords = [
-    [2, 2],
-    [width - 3, 2],
-    [2, height - 3],
-    [width - 3, height - 3],
-  ];
-  let bgR = 0;
-  let bgG = 0;
-  let bgB = 0;
-  for (const [cx, cy] of cornerCoords) {
-    const idx = (Math.max(0, cy) * width + Math.max(0, cx)) * 4;
-    bgR += data[idx];
-    bgG += data[idx + 1];
-    bgB += data[idx + 2];
+  // 1) Estimate background RGB using median of 16 border points away from rounded corners
+  const borderCoords: Array<[number, number]> = [];
+  const mx = Math.max(0, width - 5);
+  const my = Math.max(0, height - 5);
+  for (const t of [0.2, 0.4, 0.6, 0.8]) {
+    borderCoords.push([Math.round(t * mx), 4]); // top
+    borderCoords.push([Math.round(t * mx), my]); // bottom
+    borderCoords.push([4, Math.round(t * my)]); // left
+    borderCoords.push([mx, Math.round(t * my)]); // right
   }
-  bgR /= cornerCoords.length;
-  bgG /= cornerCoords.length;
-  bgB /= cornerCoords.length;
+  const rs: number[] = [];
+  const gs: number[] = [];
+  const bs: number[] = [];
+  for (const [cx, cy] of borderCoords) {
+    const idx = (Math.max(0, Math.min(height - 1, cy)) * width + Math.max(0, Math.min(width - 1, cx))) * 4;
+    rs.push(data[idx]);
+    gs.push(data[idx + 1]);
+    bs.push(data[idx + 2]);
+  }
+  const median = (arr: number[]) => {
+    const s = [...arr].sort((a, b) => a - b);
+    const mid = Math.floor(s.length / 2);
+    return s.length % 2 === 0 ? (s[mid - 1] + s[mid]) / 2 : s[mid];
+  };
+  const bgR = median(rs);
+  const bgG = median(gs);
+  const bgB = median(bs);
 
   const isForeground = (px: number, py: number): boolean => {
     const idx = (py * width + px) * 4;
@@ -1067,19 +1138,40 @@ export function projectReferenceImageColors(
     return Math.hypot(dr, dg, db) > bgTol;
   };
 
-  // 2) Auto-crop tight foreground bounding box
+  // 2) Auto-crop tight foreground bounding box (2% margin + row/col density rejects rounded white corners & specks)
+  const marginX = Math.min(Math.floor(width * 0.1), Math.max(2, Math.floor(width * 0.02)));
+  const marginY = Math.min(Math.floor(height * 0.1), Math.max(2, Math.floor(height * 0.02)));
+  const scanW = Math.max(1, width - marginX * 2);
+  const scanH = Math.max(1, height - marginY * 2);
+  const step = width * height > 40000 ? 2 : 1;
+  const rowCounts = new Int32Array(scanH);
+  const colCounts = new Int32Array(scanW);
+  for (let y = marginY; y < height - marginY; y += step) {
+    for (let x = marginX; x < width - marginX; x += step) {
+      if (isForeground(x, y)) {
+        rowCounts[y - marginY] += 1;
+        colCounts[x - marginX] += 1;
+      }
+    }
+  }
+  const minRowHits = Math.max(2, Math.floor((scanW / step) * 0.04));
+  const minColHits = Math.max(2, Math.floor((scanH / step) * 0.04));
   let fgMinX = width;
   let fgMaxX = 0;
   let fgMinY = height;
   let fgMaxY = 0;
-  for (let y = 0; y < height; y += 2) {
-    for (let x = 0; x < width; x += 2) {
-      if (isForeground(x, y)) {
-        if (x < fgMinX) fgMinX = x;
-        if (x > fgMaxX) fgMaxX = x;
-        if (y < fgMinY) fgMinY = y;
-        if (y > fgMaxY) fgMaxY = y;
-      }
+  for (let ry = 0; ry < scanH; ry += step) {
+    if (rowCounts[ry] >= minRowHits) {
+      const y = ry + marginY;
+      if (y < fgMinY) fgMinY = y;
+      if (y > fgMaxY) fgMaxY = y;
+    }
+  }
+  for (let cx = 0; cx < scanW; cx += step) {
+    if (colCounts[cx] >= minColHits) {
+      const x = cx + marginX;
+      if (x < fgMinX) fgMinX = x;
+      if (x > fgMaxX) fgMaxX = x;
     }
   }
   if (fgMaxX - fgMinX < 10 || fgMaxY - fgMinY < 10) {
@@ -1092,11 +1184,26 @@ export function projectReferenceImageColors(
   const fgW = Math.max(1, fgMaxX - fgMinX);
   const fgH = Math.max(1, fgMaxY - fgMinY);
 
-  // 3) Compute projected model bounds along yaw rotation
+  // 3) Compute projected rotated+scaled model bounds along yaw rotation
   const posAttr = model.geometry.attributes.position;
   const triCount = Math.floor(posAttr.count / 3);
   const cosY = Math.cos(yawRad);
   const sinY = Math.sin(yawRad);
+  const xform = new THREE.Matrix4().compose(
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(model.rotation[0]),
+        THREE.MathUtils.degToRad(model.rotation[1]),
+        THREE.MathUtils.degToRad(model.rotation[2]),
+        'XYZ'
+      )
+    ),
+    new THREE.Vector3(model.scale[0], model.scale[1], model.scale[2])
+  );
+  const tv0 = new THREE.Vector3();
+  const tv1 = new THREE.Vector3();
+  const tv2 = new THREE.Vector3();
 
   const projU = new Float32Array(triCount);
   const projZ = new Float32Array(triCount);
@@ -1107,9 +1214,12 @@ export function projectReferenceImageColors(
 
   for (let t = 0; t < triCount; t++) {
     const i0 = t * 3;
-    const cx = ((posAttr.getX(i0) + posAttr.getX(i0 + 1) + posAttr.getX(i0 + 2)) / 3) * model.scale[0];
-    const cy = ((posAttr.getY(i0) + posAttr.getY(i0 + 1) + posAttr.getY(i0 + 2)) / 3) * model.scale[1];
-    const cz = ((posAttr.getZ(i0) + posAttr.getZ(i0 + 1) + posAttr.getZ(i0 + 2)) / 3) * model.scale[2];
+    tv0.set(posAttr.getX(i0), posAttr.getY(i0), posAttr.getZ(i0)).applyMatrix4(xform);
+    tv1.set(posAttr.getX(i0 + 1), posAttr.getY(i0 + 1), posAttr.getZ(i0 + 1)).applyMatrix4(xform);
+    tv2.set(posAttr.getX(i0 + 2), posAttr.getY(i0 + 2), posAttr.getZ(i0 + 2)).applyMatrix4(xform);
+    const cx = (tv0.x + tv1.x + tv2.x) / 3;
+    const cy = (tv0.y + tv1.y + tv2.y) / 3;
+    const cz = (tv0.z + tv1.z + tv2.z) / 3;
     const u = cx * cosY - cy * sinY;
     projU[t] = u;
     projZ[t] = cz;
@@ -1121,7 +1231,7 @@ export function projectReferenceImageColors(
 
   const spanU = Math.max(0.1, maxU - minU);
   const spanZ = Math.max(0.1, maxZ - minZ);
-  const rgbOut = new Uint8Array(triCount * 3);
+  let rgbOut = new Uint8Array(triCount * 3);
 
   const sampleForegroundRgb = (px: number, py: number): [number, number, number] => {
     const cx = Math.min(width - 1, Math.max(0, px));
@@ -1158,6 +1268,127 @@ export function projectReferenceImageColors(
     rgbOut[t * 3 + 2] = b;
   }
 
+  // 4) 2 passes of edge-preserving adjacency RGB smoothing (high-poly meshes only so low-poly stays crisp)
+  if (triCount > 500 && triCount <= 120000) {
+    const { neighbors } = buildTriangleGraph(posAttr);
+    for (let pass = 0; pass < 2; pass++) {
+      const next = new Uint8Array(rgbOut.length);
+      for (let t = 0; t < triCount; t++) {
+        const nbs = neighbors[t];
+        const off = t * 3;
+        const r0 = rgbOut[off];
+        const g0 = rgbOut[off + 1];
+        const b0 = rgbOut[off + 2];
+        if (nbs.length === 0) {
+          next[off] = r0;
+          next[off + 1] = g0;
+          next[off + 2] = b0;
+          continue;
+        }
+        let sr = r0 * 2;
+        let sg = g0 * 2;
+        let sb = b0 * 2;
+        let wt = 2;
+        for (let j = 0; j < nbs.length; j++) {
+          const no = nbs[j] * 3;
+          const nr = rgbOut[no];
+          const ng = rgbOut[no + 1];
+          const nb = rgbOut[no + 2];
+          const dr = r0 - nr;
+          const dg = g0 - ng;
+          const db = b0 - nb;
+          if (dr * dr + dg * dg + db * db <= 5625) {
+            sr += nr;
+            sg += ng;
+            sb += nb;
+            wt += 1;
+          }
+        }
+        next[off] = Math.round(sr / wt);
+        next[off + 1] = Math.round(sg / wt);
+        next[off + 2] = Math.round(sb / wt);
+      }
+      rgbOut = next;
+    }
+  }
+
   return rgbOut;
+}
+
+/**
+ * Exports a single SceneModel as binary little-endian `.ply` preserving EXACT triangle order (1:1)
+ * and per-face RGB (`uchar red green blue`) so the Python AI worker receives real color information
+ * from GLB/FBX textures or Reference-Photo Vertex Colors.
+ */
+export function exportModelToColoredPLY(model: SceneModel): Uint8Array {
+  const posAttr = model.geometry.attributes.position;
+  const triCount = Math.floor(posAttr.count / 3);
+  const vertCount = triCount * 3;
+  const rgb = model.triangleColorsRgb;
+
+  const headerText =
+    `ply\n` +
+    `format binary_little_endian 1.0\n` +
+    `comment FF-AD5X BambOrca exact face-indexed export\n` +
+    `element vertex ${vertCount}\n` +
+    `property float x\n` +
+    `property float y\n` +
+    `property float z\n` +
+    `element face ${triCount}\n` +
+    `property list uchar int vertex_indices\n` +
+    `property uchar red\n` +
+    `property uchar green\n` +
+    `property uchar blue\n` +
+    `end_header\n`;
+
+  const headerBytes = new TextEncoder().encode(headerText);
+  const vertBytes = vertCount * 12;
+  const faceBytes = triCount * 16; // 1 uchar count + 3 int32 indices + 3 uchar rgb
+  const out = new Uint8Array(headerBytes.length + vertBytes + faceBytes);
+  out.set(headerBytes, 0);
+
+  const view = new DataView(out.buffer);
+  const xform = new THREE.Matrix4().compose(
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(model.rotation[0]),
+        THREE.MathUtils.degToRad(model.rotation[1]),
+        THREE.MathUtils.degToRad(model.rotation[2]),
+        'XYZ'
+      )
+    ),
+    new THREE.Vector3(model.scale[0], model.scale[1], model.scale[2])
+  );
+  const v = new THREE.Vector3();
+
+  let off = headerBytes.length;
+  for (let i = 0; i < vertCount; i++) {
+    v.set(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i)).applyMatrix4(xform);
+    view.setFloat32(off, v.x, true);
+    view.setFloat32(off + 4, v.y, true);
+    view.setFloat32(off + 8, v.z, true);
+    off += 12;
+  }
+
+  for (let t = 0; t < triCount; t++) {
+    const v0 = t * 3;
+    view.setUint8(off, 3);
+    view.setInt32(off + 1, v0, true);
+    view.setInt32(off + 5, v0 + 1, true);
+    view.setInt32(off + 9, v0 + 2, true);
+    if (rgb && t * 3 + 2 < rgb.length) {
+      view.setUint8(off + 13, rgb[t * 3]);
+      view.setUint8(off + 14, rgb[t * 3 + 1]);
+      view.setUint8(off + 15, rgb[t * 3 + 2]);
+    } else {
+      view.setUint8(off + 13, 200);
+      view.setUint8(off + 14, 200);
+      view.setUint8(off + 15, 200);
+    }
+    off += 16;
+  }
+
+  return out;
 }
 

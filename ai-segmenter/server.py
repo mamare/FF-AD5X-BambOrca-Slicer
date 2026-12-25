@@ -87,7 +87,9 @@ def _detect_backends() -> list[str]:
 
 def _load_mesh(raw_bytes: bytes, file_name: str) -> trimesh.Trimesh:
     ext = Path(file_name).suffix.lower().lstrip(".") or "stl"
-    loaded = trimesh.load(io.BytesIO(raw_bytes), file_type=ext, force="mesh")
+    # process=False prevents trimesh from dropping degenerate faces or reordering triangle indices
+    # so returned triangleIndices align 1:1 with BambOrca's geometry.
+    loaded = trimesh.load(io.BytesIO(raw_bytes), file_type=ext, force="mesh", process=False)
     if isinstance(loaded, trimesh.Scene):
         meshes = [g for g in loaded.geometry.values() if isinstance(g, trimesh.Trimesh)]
         if not meshes:
@@ -103,6 +105,13 @@ def _load_mesh(raw_bytes: bytes, file_name: str) -> trimesh.Trimesh:
 def _extract_face_rgb(mesh: trimesh.Trimesh) -> np.ndarray | None:
     try:
         vis = mesh.visual
+        # Direct face_colors (e.g. colored PLY exported by BambOrca)
+        direct_fc = getattr(vis, "face_colors", None)
+        if direct_fc is not None and len(direct_fc) == len(mesh.faces):
+            arr = np.asarray(direct_fc[:, :3], dtype=np.float32)
+            if np.std(arr) > 2.0:
+                return arr
+        # Texture / vertex color fallback (e.g. GLB/GLTF)
         if hasattr(vis, "to_color"):
             color_vis = vis.to_color()
             fc = getattr(color_vis, "face_colors", None)
@@ -113,6 +122,64 @@ def _extract_face_rgb(mesh: trimesh.Trimesh) -> np.ndarray | None:
     except Exception:
         pass
     return None
+
+
+def _compute_welded_face_adjacency(mesh: trimesh.Trimesh) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Computes (adjacency_pairs, dihedral_angles) using quantized vertex positions without
+    mutating or reordering `mesh.faces` (essential when loaded with process=False).
+    """
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    normals = np.asarray(mesh.face_normals, dtype=np.float64)
+    if len(faces) == 0:
+        return np.empty((0, 2), dtype=np.int64), np.empty((0,), dtype=np.float32)
+
+    qverts = np.round(verts * 500.0).astype(np.int64)
+    vert_map: dict[tuple[int, int, int], int] = {}
+    vid = np.empty(len(qverts), dtype=np.int64)
+    next_id = 0
+    for i, row in enumerate(qverts):
+        key = (int(row[0]), int(row[1]), int(row[2]))
+        existing = vert_map.get(key)
+        if existing is None:
+            vert_map[key] = next_id
+            vid[i] = next_id
+            next_id += 1
+        else:
+            vid[i] = existing
+
+    wfaces = vid[faces]
+    edge_map: dict[tuple[int, int], list[int]] = {}
+    for fi in range(len(wfaces)):
+        a, b, c = int(wfaces[fi, 0]), int(wfaces[fi, 1]), int(wfaces[fi, 2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            if u == v:
+                continue
+            ek = (u, v) if u < v else (v, u)
+            bucket = edge_map.get(ek)
+            if bucket is None:
+                edge_map[ek] = [fi]
+            elif len(bucket) < 6:
+                bucket.append(fi)
+
+    pairs: list[tuple[int, int]] = []
+    for bucket in edge_map.values():
+        if len(bucket) == 2:
+            pairs.append((bucket[0], bucket[1]))
+        elif len(bucket) > 2:
+            for i in range(len(bucket)):
+                for j in range(i + 1, len(bucket)):
+                    pairs.append((bucket[i], bucket[j]))
+
+    if not pairs:
+        return np.empty((0, 2), dtype=np.int64), np.empty((0,), dtype=np.float32)
+
+    adj = np.asarray(pairs, dtype=np.int64)
+    dots = np.sum(normals[adj[:, 0]] * normals[adj[:, 1]], axis=1)
+    dots = np.clip(dots, -1.0, 1.0)
+    angles = np.arccos(dots).astype(np.float32)
+    return adj, angles
 
 
 def _run_hunyuan_p3sam(mesh: trimesh.Trimesh, num_parts: int) -> np.ndarray | None:
@@ -151,12 +218,12 @@ def _run_spectral_cuda_segmentation(
     centers = np.asarray(mesh.triangles_center, dtype=np.float32)
     normals = np.asarray(mesh.face_normals, dtype=np.float32)
 
-    # Normalize spatial coordinates into [-1, 1]
+    # Normalize spatial coordinates into [0, 1]
     c_min = centers.min(axis=0)
     c_span = np.maximum(centers.max(axis=0) - c_min, 1e-4)
     c_norm = (centers - c_min) / c_span
 
-    # Build multi-cue feature tensor: [X, Y, Z*1.35, Nx*0.45, Ny*0.45, Nz*0.45, (+ RGB*1.25 if GLB colored!)]
+    # Build multi-cue feature tensor: [X, Y, Z*1.35, Nx*0.48, Ny*0.48, Nz*0.48, (+ RGB*1.45 if colored!)]
     feats = [
         c_norm[:, 0:1] * 1.0,
         c_norm[:, 1:2] * 1.0,
@@ -168,10 +235,9 @@ def _run_spectral_cuda_segmentation(
 
     X = np.concatenate(feats, axis=1).astype(np.float32)
 
-    # Graph diffusion smoothing across face adjacency (2 iterations respecting dihedral creases!)
-    adj = mesh.face_adjacency
+    # Graph diffusion smoothing across welded face adjacency (preserving original face indices!)
+    adj, angles = _compute_welded_face_adjacency(mesh)
     if len(adj) > 0:
-        angles = mesh.face_adjacency_angles
         # Strongly connect smooth faces, cut cleanly across sharp seams (> 28 deg)
         weights = np.exp(-((angles / 0.48) ** 2)).astype(np.float32)
         if face_rgb is not None:
@@ -253,7 +319,7 @@ def _plan_plates(regions: list[dict[str, Any]], max_colors_per_plate: int = 4) -
     for r in regions:
         pg, sl = assign[r["id"]]
         r["plateGroup"] = pg
-        r["assignedSlot"] = sl
+        r["assignedSlot"] = int(max(0, min(limit - 1, sl)))
     return regions
 
 
@@ -303,7 +369,7 @@ async def segment_mesh(
 
     if labels is None:
         labels = _run_spectral_cuda_segmentation(mesh, n_parts, face_rgb)
-        if backend_used not in ("hunyuan_p3sam", "partfield"):
+        if chosen != "hunyuan_p3sam" or backend_used != "hunyuan_p3sam":
             backend_used = "spectral_cuda"
 
     areas = np.asarray(mesh.area_faces, dtype=np.float64)

@@ -42,6 +42,10 @@ interface DevicePanelProps {
   onRefreshTelemetry: () => void;
   onSendControl: (cmd: 'pause' | 'resume' | 'cancel' | 'led_on' | 'led_off') => void;
   onSendMoonrakerMacro: (script: string) => void;
+  onSetTemperature: (targets: { nozzle?: number; bed?: number }) => void;
+  onHomeAxes: () => void;
+  onIfsBayAction: (action: 'load' | 'unload' | 'cancel', slotId: 1 | 2 | 3 | 4) => void;
+  onSyncIfsFromPrinter: () => void;
   onSendSlicedPrint: (mapping: Record<number, number>, printNow: boolean) => void;
   onAnalyzeCameraSnapshot: (base64Jpeg: string, modeLabel: string) => Promise<string>;
   firmwareMode: FirmwareMode;
@@ -64,6 +68,50 @@ interface DevicePanelProps {
   onToggleUseOrcaEngine: (v: boolean) => void;
   onRefreshOrcaEngine: (customPath?: string) => Promise<void>;
   onInstallOrcaProfiles: () => Promise<void>;
+}
+
+function hexRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '');
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
+  const num = parseInt(full || '808080', 16);
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+function redmeanDist2(aHex: string, bHex: string): number {
+  const [r1, g1, b1] = hexRgb(aHex);
+  const [r2, g2, b2] = hexRgb(bHex);
+  const rMean = (r1 + r2) * 0.5;
+  const dr = r1 - r2;
+  const dg = g1 - g2;
+  const db = b1 - b2;
+  return (2 + rMean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rMean) / 256) * db * db;
+}
+
+function computeSmartSlotMap(
+  usedSlots: number[],
+  slots: IfsSlot[],
+  bays: AD5XTelemetry['ifsBays']
+): Record<number, number> {
+  const loadedBays = bays.filter((b) => b.loaded);
+  const pool = loadedBays.length > 0 ? loadedBays : bays;
+  const out: Record<number, number> = { 0: 1, 1: 2, 2: 3, 3: 4 };
+  const taken = new Set<number>();
+
+  for (const toolIdx of usedSlots) {
+    const toolColor = slots[toolIdx]?.colorHex ?? '#808080';
+    let bestBay = pool[0]?.slotId ?? toolIdx + 1;
+    let bestDist = Infinity;
+    for (const bay of pool) {
+      const dist = redmeanDist2(toolColor, bay.colorHex) + (taken.has(bay.slotId) ? 1e9 : 0);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestBay = bay.slotId;
+      }
+    }
+    out[toolIdx] = bestBay;
+    taken.add(bestBay);
+  }
+  return out;
 }
 
 const ZMOD_STEPS = [
@@ -96,6 +144,10 @@ export function DevicePanel({
   onRefreshTelemetry,
   onSendControl,
   onSendMoonrakerMacro,
+  onSetTemperature,
+  onHomeAxes,
+  onIfsBayAction,
+  onSyncIfsFromPrinter,
   onSendSlicedPrint,
   onAnalyzeCameraSnapshot,
   firmwareMode,
@@ -490,22 +542,63 @@ export function DevicePanel({
               </div>
             </div>
 
+            {/* Quick AD5X Hardware Controls (Simulation, Stock 8898, Z-Mod Moonraker) */}
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <button
+                onClick={() => onSetTemperature({ nozzle: 215, bed: 55 })}
+                className="px-2.5 py-1 rounded bg-[#232732] hover:bg-[#2f3544] border border-[#353b48] text-[#fbbf24] font-medium cursor-pointer"
+                title="Pré-aquecer PLA (Bico 215°C / Mesa 55°C)"
+              >
+                PLA (215°/55°)
+              </button>
+              <button
+                onClick={() => onSetTemperature({ nozzle: 245, bed: 75 })}
+                className="px-2.5 py-1 rounded bg-[#232732] hover:bg-[#2f3544] border border-[#353b48] text-[#fb923c] font-medium cursor-pointer"
+                title="Pré-aquecer PETG (Bico 245°C / Mesa 75°C)"
+              >
+                PETG (245°/75°)
+              </button>
+              <button
+                onClick={() => onSetTemperature({ nozzle: 0, bed: 0 })}
+                className="px-2.5 py-1 rounded bg-[#232732] hover:bg-[#2f3544] border border-[#353b48] text-[#38bdf8] font-medium cursor-pointer"
+                title="Desligar aquecedores (Esfriar)"
+              >
+                Esfriar (0°)
+              </button>
+              <button
+                onClick={onHomeAxes}
+                className="px-2.5 py-1 rounded bg-[#232732] hover:bg-[#2f3544] border border-[#353b48] text-[#e5e7eb] font-medium cursor-pointer"
+                title="Referenciar eixos (Home G28)"
+              >
+                Home (G28)
+              </button>
+            </div>
+
             {/* IFS Physical 4-Bay Status + Mapper */}
             <div className="bg-[#14161a] border border-[#2b303a] rounded-lg p-3.5 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[12px] font-semibold text-white">
                   Módulo IFS — 4 Canais Físicos & Mapeamento do Projeto
                 </span>
-                <span className="text-[10px] font-mono-num text-[#9aa3b2]">
-                  {sliceResult ? `${sliceResult.usedSlots.length} cores no projeto` : 'Fatie um projeto para enviar'}
-                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={onSyncIfsFromPrinter}
+                    className="px-2 py-0.5 rounded bg-[#232833] hover:bg-[#2f3645] border border-[#38bdf8]/40 text-[#7dd3fc] text-[10px] font-semibold cursor-pointer"
+                    title="Copia cores e materiais detectados nas baias físicas da AD5X para os canais C1–C4 do fatiador"
+                  >
+                    Ler IFS da AD5X → Fatiador
+                  </button>
+                  <span className="text-[10px] font-mono-num text-[#9aa3b2]">
+                    {sliceResult ? `${sliceResult.usedSlots.length} cores no projeto` : 'Fatie um projeto para enviar'}
+                  </span>
+                </div>
               </div>
 
               <div className="grid grid-cols-4 gap-2">
                 {telemetry.ifsBays.map((bay) => (
                   <div
                     key={bay.slotId}
-                    className={`rounded-md p-2.5 border text-center space-y-1 ${
+                    className={`rounded-md p-2 border text-center space-y-1 ${
                       bay.active ? 'bg-[#00b36b]/12 border-[#00b36b]' : 'bg-[#1c1f26] border-[#2e3340]'
                     }`}
                   >
@@ -518,6 +611,22 @@ export function DevicePanel({
                     </div>
                     <div className="text-[11px] text-[#cbd5e1]">{bay.loaded ? bay.materialName : 'Vazio'}</div>
                     {bay.active && <div className="text-[9px] text-[#34d399] font-semibold">NO BICO</div>}
+                    <div className="flex items-center justify-center gap-1 pt-0.5">
+                      <button
+                        onClick={() => onIfsBayAction('load', bay.slotId as 1 | 2 | 3 | 4)}
+                        title={`Carregar Bay ${bay.slotId}`}
+                        className="px-1.5 py-0.5 rounded bg-[#252a36] hover:bg-[#00b36b]/25 text-[9px] text-[#34d399] cursor-pointer"
+                      >
+                        Carregar
+                      </button>
+                      <button
+                        onClick={() => onIfsBayAction('unload', bay.slotId as 1 | 2 | 3 | 4)}
+                        title={`Descarregar Bay ${bay.slotId}`}
+                        className="px-1.5 py-0.5 rounded bg-[#252a36] hover:bg-[#f59e0b]/25 text-[9px] text-[#fbbf24] cursor-pointer"
+                      >
+                        Recuar
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -537,6 +646,7 @@ export function DevicePanel({
                         <span className="font-mono-num text-white">T{toolIdx}</span>
                         <span className="text-[#7c8596]">→</span>
                         <select
+                          aria-label={`Mapear T${toolIdx} para baia IFS`}
                           value={slotMap[toolIdx] ?? toolIdx + 1}
                           onChange={(e) =>
                             setSlotMap((prev) => ({ ...prev, [toolIdx]: Number(e.target.value) }))
@@ -551,6 +661,15 @@ export function DevicePanel({
                         </select>
                       </div>
                     ))}
+                    <button
+                      onClick={() =>
+                        setSlotMap(computeSmartSlotMap(sliceResult.usedSlots, slots, telemetry.ifsBays))
+                      }
+                      className="px-2 py-1 rounded bg-[#252932] hover:bg-[#313744] border border-[#38bdf8]/40 text-[#7dd3fc] text-[10px] font-semibold cursor-pointer"
+                      title="Associa automaticamente cada cor do fatiamento à baia física mais próxima no IFS"
+                    >
+                      Auto-Mapear Cores
+                    </button>
                   </div>
                   <div className="flex items-center gap-2">
                     <button
@@ -677,7 +796,9 @@ export function DevicePanel({
             {/* 1-Click Z-Mod / QuickSwap Moonraker Macros */}
             <div className="space-y-2">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[#8c95a6]">
-                Comandos Z-Mod & QuickSwap-5X em 1 Clique (via Moonraker :7125)
+                {connection.protocol === 'moonraker_7125'
+                  ? 'Comandos Z-Mod & QuickSwap-5X em 1 Clique (via Moonraker :7125)'
+                  : 'Comandos Rápidos (requer Z-Mod :7125) / Console TCP (:8899)'}
               </div>
               <div className="grid grid-cols-2 gap-1.5 text-[11px]">
                 {[
@@ -723,7 +844,11 @@ export function DevicePanel({
                   type="text"
                   value={consoleCmd}
                   onChange={(e) => setConsoleCmd(e.target.value)}
-                  placeholder="Console Klipper direto (ex: M115, SAVE_ZMOD_DATA, ZFLASH)..."
+                  placeholder={
+                    connection.protocol === 'moonraker_7125'
+                      ? 'Console Klipper direto (ex: M115, SAVE_ZMOD_DATA, ZFLASH)...'
+                      : 'Console TCP Stock 8899 (ex: ~M115, ~M105, ~G28)...'
+                  }
                   className="flex-1 bg-[#131519] border border-[#323846] rounded px-2.5 py-1.5 font-mono-num text-[11px] text-white"
                 />
                 <button
@@ -859,7 +984,7 @@ export function DevicePanel({
                       <div className="min-w-0">
                         <div className="font-semibold text-white truncate">{job.fileName}</div>
                         <div className="text-[#8c95a6] font-mono-num text-[10px]">
-                          {job.weightGrams}g • {job.filamentChanges} trocas • Economia -{job.savedPurgeGrams}g
+                          {job.weightGrams}g • {job.filamentChanges} trocas • Economia {job.savedPurgeGrams}g
                         </div>
                       </div>
                       <span className="px-2 py-0.5 rounded bg-[#00b36b]/15 text-[#34d399] font-mono-num text-[10px]">

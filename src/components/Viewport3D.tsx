@@ -388,7 +388,7 @@ export function Viewport3D({
       1,
       2500
     );
-    camera.position.set(195, 185, 245);
+    camera.position.set(210, 195, 265);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
@@ -401,7 +401,7 @@ export function Viewport3D({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
-    controls.target.set(0, 32, 0);
+    controls.target.set(0, 42, 0);
     controls.maxPolarAngle = Math.PI * 0.495;
     controls.minDistance = 45;
     controls.maxDistance = 680;
@@ -906,8 +906,8 @@ export function Viewport3D({
         vertexColors: true,
         roughness: 0.42,
         metalness: 0.08,
-        emissive: isSel ? new THREE.Color(0x00b36b) : new THREE.Color(0x000000),
-        emissiveIntensity: isSel ? 0.14 : 0,
+        emissive: new THREE.Color(0x000000),
+        emissiveIntensity: 0,
       });
 
       const mesh = new THREE.Mesh(coloredGeo, mat);
@@ -923,6 +923,23 @@ export function Viewport3D({
       mesh.userData.modelId = model.id;
       group.add(mesh);
       if (isSel) selectedMesh = mesh;
+    }
+
+    // OrcaSlicer-style thin green bounding outline around selected model (keeps dark filaments true-to-life!)
+    let selectionHelper: THREE.Box3Helper | null = null;
+    if (showSolidModels && mode === 'prepare' && selectedMesh && group.parent) {
+      selectedMesh.updateMatrixWorld(true);
+      const box = new THREE.Box3().setFromObject(selectedMesh);
+      if (!box.isEmpty()) {
+        // Convert world-space box back into printerRoot local Z-up coords
+        const invParent = new THREE.Matrix4().copy(group.parent.matrixWorld).invert();
+        box.applyMatrix4(invParent);
+        selectionHelper = new THREE.Box3Helper(box, 0x00c978);
+        const hMat = selectionHelper.material as THREE.LineBasicMaterial;
+        hMat.transparent = true;
+        hMat.opacity = 0.65;
+        group.parent.add(selectionHelper);
+      }
     }
 
     // Attach 3D Gizmo when Move / Rotate / Scale tool is active in Prepare mode
@@ -960,6 +977,14 @@ export function Viewport3D({
         );
       }
     }
+
+    return () => {
+      if (selectionHelper && group.parent) {
+        group.parent.remove(selectionHelper);
+        selectionHelper.geometry.dispose();
+        (selectionHelper.material as THREE.Material).dispose();
+      }
+    };
   }, [models, selectedModelId, selectedModel, slots, mode, sliceResult, flush, activeTool, cutZ, colorViewMode]);
 
   // Sync sliced toolpath lines in Preview mode (works for BOTH built-in & real OrcaSlicer C++ G-code!)
@@ -1039,8 +1064,8 @@ export function Viewport3D({
     const cam = cameraRef.current;
     const ctrl = controlsRef.current;
     if (!cam || !ctrl) return;
-    ctrl.target.set(0, 32, 0);
-    if (preset === 'iso') cam.position.set(195, 185, 245);
+    ctrl.target.set(0, 42, 0);
+    if (preset === 'iso') cam.position.set(210, 195, 265);
     if (preset === 'top') cam.position.set(0, 320, 0.1);
     if (preset === 'front') cam.position.set(0, 55, 270);
     if (preset === 'right') cam.position.set(270, 55, 0);

@@ -14,12 +14,18 @@ import {
 } from './aiSegmenter';
 import { startRtspToMjpegProxy, stopRtspProxy } from './cameraProxy';
 import {
+  configureAD5XIfsSlot,
+  controlAD5XIfs,
   discoverAD5XPrinters,
   getAD5XDetail,
   getTcp8899Telemetry,
+  homeAD5X,
+  listAD5XFiles,
   queryTcp8899,
   scanPrinterPorts,
   sendAD5XControl,
+  sendTcp8899Gcode,
+  setAD5XTemperature,
   uploadAndPrintAD5X,
   type AD5XConnectionConfig,
   type AD5XMaterialMapping,
@@ -203,6 +209,61 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle(
+    'ad5x:set-temp',
+    async (_event, config: AD5XConnectionConfig, targets: { nozzle?: number; bed?: number }) => {
+      try {
+        return await setAD5XTemperature(config, targets);
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    }
+  );
+
+  ipcMain.handle('ad5x:home', async (_event, config: AD5XConnectionConfig) => {
+    try {
+      return await homeAD5X(config);
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle(
+    'ad5x:ifs-control',
+    async (_event, config: AD5XConnectionConfig, action: 'load' | 'unload' | 'cancel', slot: 1 | 2 | 3 | 4) => {
+      try {
+        return await controlAD5XIfs(config, action, slot);
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    }
+  );
+
+  ipcMain.handle(
+    'ad5x:ifs-config',
+    async (
+      _event,
+      config: AD5XConnectionConfig,
+      slot: 1 | 2 | 3 | 4,
+      materialName: string,
+      colorHex: string
+    ) => {
+      try {
+        return await configureAD5XIfsSlot(config, slot, materialName, colorHex);
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : String(err) };
+      }
+    }
+  );
+
+  ipcMain.handle('ad5x:gcode-list', async (_event, config: AD5XConnectionConfig) => {
+    try {
+      return await listAD5XFiles(config);
+    } catch (err) {
+      return { ok: false, files: [], error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle(
     'ad5x:upload-print',
     async (
       _event,
@@ -229,18 +290,26 @@ function registerIpcHandlers(): void {
     }
   );
 
-  ipcMain.handle('ad5x:ping-tcp', async (_event, ip: string) => {
+  ipcMain.handle('ad5x:ping-tcp', async (_event, ip: string, tcpPort = 8899) => {
     try {
-      const output = await queryTcp8899(ip);
+      const output = await queryTcp8899(ip, '~M115\r\n', 3000, tcpPort);
       return { ok: true, output };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 
-  ipcMain.handle('ad5x:tcp-telemetry', async (_event, ip: string) => {
+  ipcMain.handle('ad5x:send-tcp-gcode', async (_event, ip: string, command: string, tcpPort = 8899) => {
     try {
-      const data = await getTcp8899Telemetry(ip);
+      return await sendTcp8899Gcode(ip, command, tcpPort);
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle('ad5x:tcp-telemetry', async (_event, ip: string, tcpPort = 8899) => {
+    try {
+      const data = await getTcp8899Telemetry(ip, tcpPort);
       return { ok: true, data };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };

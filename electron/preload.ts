@@ -16,17 +16,46 @@ export interface ElectronBridgeAPI {
   saveLocalStore: (key: string, value: unknown) => Promise<boolean>;
   loadLocalStore: <T = unknown>(key: string) => Promise<T | null>;
   discoverAD5X: () => Promise<Array<{ ip: string; name: string; serialNumber: string; port: number }>>;
-  getAD5XDetail: (config: { ip: string; serialNumber: string; checkCode: string }) => Promise<{
+  getAD5XDetail: (config: { ip: string; port?: number; tcpPort?: number; serialNumber: string; checkCode: string }) => Promise<{
     ok: boolean;
     data?: unknown;
     error?: string;
   }>;
   sendAD5XControl: (
-    config: { ip: string; serialNumber: string; checkCode: string },
+    config: { ip: string; port?: number; tcpPort?: number; serialNumber: string; checkCode: string },
     command: 'pause' | 'resume' | 'cancel' | 'led_on' | 'led_off'
   ) => Promise<{ ok: boolean; message: string }>;
+  setAD5XTemperature: (
+    config: { ip: string; port?: number; tcpPort?: number; serialNumber: string; checkCode: string },
+    targets: { nozzle?: number; bed?: number }
+  ) => Promise<{ ok: boolean; message: string }>;
+  homeAD5X: (config: {
+    ip: string;
+    port?: number;
+    tcpPort?: number;
+    serialNumber: string;
+    checkCode: string;
+  }) => Promise<{ ok: boolean; message: string }>;
+  controlAD5XIfs: (
+    config: { ip: string; port?: number; tcpPort?: number; serialNumber: string; checkCode: string },
+    action: 'load' | 'unload' | 'cancel',
+    slot: 1 | 2 | 3 | 4
+  ) => Promise<{ ok: boolean; message: string }>;
+  configureAD5XIfsSlot: (
+    config: { ip: string; port?: number; tcpPort?: number; serialNumber: string; checkCode: string },
+    slot: 1 | 2 | 3 | 4,
+    materialName: string,
+    colorHex: string
+  ) => Promise<{ ok: boolean; message: string }>;
+  listAD5XFiles: (config: {
+    ip: string;
+    port?: number;
+    tcpPort?: number;
+    serialNumber: string;
+    checkCode: string;
+  }) => Promise<{ ok: boolean; files: string[]; error?: string }>;
   uploadAndPrintAD5X: (payload: {
-    config: { ip: string; serialNumber: string; checkCode: string };
+    config: { ip: string; port?: number; tcpPort?: number; serialNumber: string; checkCode: string };
     fileName: string;
     fileBytes: Uint8Array;
     printNow: boolean;
@@ -42,8 +71,9 @@ export interface ElectronBridgeAPI {
       slotMaterialColor: string;
     }>;
   }) => Promise<{ ok: boolean; message: string }>;
-  pingTcp8899: (ip: string) => Promise<{ ok: boolean; output?: string; error?: string }>;
-  getTcp8899Telemetry: (ip: string) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
+  pingTcp8899: (ip: string, tcpPort?: number) => Promise<{ ok: boolean; output?: string; error?: string }>;
+  sendTcp8899Gcode: (ip: string, command: string, tcpPort?: number) => Promise<{ ok: boolean; message: string }>;
+  getTcp8899Telemetry: (ip: string, tcpPort?: number) => Promise<{ ok: boolean; data?: unknown; error?: string }>;
   scanPrinterPorts: (ip: string) => Promise<Array<{ port: number; label: string; open: boolean }>>;
   openExternalUrl: (url: string) => Promise<boolean>;
   getMoonrakerDetail: (ip: string, port?: number) => Promise<{
@@ -152,9 +182,16 @@ const api: ElectronBridgeAPI = {
   discoverAD5X: () => ipcRenderer.invoke('ad5x:discover'),
   getAD5XDetail: (config) => ipcRenderer.invoke('ad5x:detail', config),
   sendAD5XControl: (config, command) => ipcRenderer.invoke('ad5x:control', config, command),
+  setAD5XTemperature: (config, targets) => ipcRenderer.invoke('ad5x:set-temp', config, targets),
+  homeAD5X: (config) => ipcRenderer.invoke('ad5x:home', config),
+  controlAD5XIfs: (config, action, slot) => ipcRenderer.invoke('ad5x:ifs-control', config, action, slot),
+  configureAD5XIfsSlot: (config, slot, materialName, colorHex) =>
+    ipcRenderer.invoke('ad5x:ifs-config', config, slot, materialName, colorHex),
+  listAD5XFiles: (config) => ipcRenderer.invoke('ad5x:gcode-list', config),
   uploadAndPrintAD5X: (payload) => ipcRenderer.invoke('ad5x:upload-print', payload),
-  pingTcp8899: (ip) => ipcRenderer.invoke('ad5x:ping-tcp', ip),
-  getTcp8899Telemetry: (ip) => ipcRenderer.invoke('ad5x:tcp-telemetry', ip),
+  pingTcp8899: (ip, tcpPort) => ipcRenderer.invoke('ad5x:ping-tcp', ip, tcpPort),
+  sendTcp8899Gcode: (ip, command, tcpPort) => ipcRenderer.invoke('ad5x:send-tcp-gcode', ip, command, tcpPort),
+  getTcp8899Telemetry: (ip, tcpPort) => ipcRenderer.invoke('ad5x:tcp-telemetry', ip, tcpPort),
   scanPrinterPorts: (ip) => ipcRenderer.invoke('ad5x:scan-ports', ip),
   openExternalUrl: (url) => ipcRenderer.invoke('shell:open-external', url),
   getMoonrakerDetail: (ip, port) => ipcRenderer.invoke('moonraker:detail', ip, port),

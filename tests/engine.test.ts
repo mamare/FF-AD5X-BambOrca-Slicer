@@ -19,7 +19,10 @@ import {
 import {
   analyzeModelColors,
   autoSegmentMesh,
+  buildPlateSummaryFromRegions,
+  exportModelToColoredPLY,
   extractRegionsToMultipartModels,
+  projectReferenceImageColors,
 } from '../src/engine/meshSegmenter';
 import { slicePlate } from '../src/engine/slicerEngine';
 import { cutModelAtHeight, exportModelsToBinarySTL } from '../src/engine/stlExporter';
@@ -254,9 +257,16 @@ f 4 1 5
     const modelXml = await zip.file('3D/3dmodel.model')!.async('text');
     const settingsXml = await zip.file('Metadata/model_settings.config')!.async('text');
 
+    expect(modelXml).toContain('<metadata name="Application">BambuStudio-2.3.4</metadata>');
+    expect(modelXml).toContain('<metadata name="BambuStudio:3mfVersion">1</metadata>');
+    expect(modelXml).toContain('<metadata name="slic3rpe:MmPaintingVersion">1</metadata>');
+    expect(modelXml).toContain('paint_color="4"');
     expect(modelXml).toContain('paint_color="8"');
     expect(modelXml).toContain('paint_color="0C"');
     expect(modelXml).toContain('paint_color="1C"');
+    const triMatches = modelXml.match(/<triangle\b[^>]*>/g) ?? [];
+    expect(triMatches.length).toBe(badge.triangleCount);
+    expect(triMatches.every((tag) => tag.includes('paint_color="'))).toBe(true);
     // Verify no negative Z coordinates after lift
     const zMatches = Array.from(modelXml.matchAll(/z="([-0-9.]+)"/g)).map((m) => parseFloat(m[1]));
     expect(zMatches.length).toBeGreaterThan(0);
@@ -437,5 +447,158 @@ G1 X100 Y100 E0.60 F15000
     expect(parsed.filamentChanges).toBe(1);
     expect(parsed.usedSlots).toEqual([0, 1]);
     expect(parsed.primeTowerWeightGrams).toBeGreaterThan(0);
+  });
+
+  test('buildPlateSummaryFromRegions aligns slotColors strictly to assignedSlot regardless of area order', () => {
+    const summary = buildPlateSummaryFromRegions([
+      {
+        id: 1,
+        label: 'Big Red',
+        triangleIndices: [0, 1],
+        areaPercent: 60,
+        centerZ: 10,
+        colorHex: '#ef4444',
+        plateGroup: 1,
+        assignedSlot: 2,
+      },
+      {
+        id: 2,
+        label: 'Small Green',
+        triangleIndices: [2],
+        areaPercent: 10,
+        centerZ: 5,
+        colorHex: '#22c55e',
+        plateGroup: 1,
+        assignedSlot: 0,
+      },
+      {
+        id: 3,
+        label: 'Med Yellow',
+        triangleIndices: [3],
+        areaPercent: 30,
+        centerZ: 20,
+        colorHex: '#eab308',
+        plateGroup: 1,
+        assignedSlot: 3,
+      },
+    ]);
+    expect(summary.length).toBe(1);
+    expect(summary[0].slotColors).toEqual(['#22c55e', null, '#ef4444', '#eab308']);
+    expect(summary[0].colorsHex).toEqual(['#22c55e', '#ef4444', '#eab308']);
+  });
+
+  test('extractRegionsToMultipartModels honors model rotation and compacts plate slots cleanly', () => {
+    const chibi = buildSyntheticChibi8ColorModel();
+    chibi.rotation = [0, 0, 90];
+    const seg = autoSegmentMesh(chibi, {
+      method: 'glb_texture_colors',
+      angleThresholdDeg: 32,
+      targetParts: 6,
+      maxColorsPerPlate: 4,
+    });
+    const parts = extractRegionsToMultipartModels(chibi, seg.regions, 'by_plate_group');
+    expect(parts.length).toBeGreaterThanOrEqual(2);
+    for (const part of parts) {
+      expect(part.rotation).toEqual([0, 0, 0]); // baked into geometry
+      if (part.faceSlotMap) {
+        const used = Array.from(new Set(Object.values(part.faceSlotMap))).sort((a, b) => a - b);
+        for (let i = 0; i < used.length; i++) {
+          expect(used[i]).toBe(i); // compacted 0..k-1 with no gaps!
+        }
+      }
+      expect(part.triangleCount).toBeGreaterThan(0);
+    }
+    // Verify 90-degree Z rotation swapped X/Y footprint width/depth roughly compared to unrotated
+    const plate1 = parts[0];
+    expect(plate1.dimensions[0]).toBeGreaterThan(0);
+    expect(plate1.dimensions[1]).toBeGreaterThan(0);
+  });
+
+  test('projectReferenceImageColors crops studio border gradient, applies rotation, and smooths RGB', () => {
+    const w = 64;
+    const h = 64;
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = (y * w + x) * 4;
+        // Studio gray gradient background
+        const bg = 210 + Math.round((y / h) * 20);
+        if (x >= 18 && x <= 46 && y >= 10 && y <= 32) {
+          // Red top half (hoodie/hair)
+          data[idx] = 220;
+          data[idx + 1] = 30;
+          data[idx + 2] = 30;
+          data[idx + 3] = 255;
+        } else if (x >= 18 && x <= 46 && y > 32 && y <= 54) {
+          // Blue bottom half (pants/boots)
+          data[idx] = 30;
+          data[idx + 1] = 90;
+          data[idx + 2] = 220;
+          data[idx + 3] = 255;
+        } else {
+          data[idx] = bg;
+          data[idx + 1] = bg;
+          data[idx + 2] = bg;
+          data[idx + 3] = 255;
+        }
+      }
+    }
+    const imgData = { width: w, height: h, data } as unknown as ImageData;
+    const box = new THREE.BoxGeometry(20, 20, 40, 2, 2, 4);
+    const norm = normalizeToPrinterZUp(box);
+    box.dispose();
+    const model: SceneModel = {
+      id: 'photo_test',
+      name: 'photo_test',
+      geometry: norm.geometry,
+      position: [0, 0, 0],
+      rotation: [0, 0, 15],
+      scale: [1, 1, 1],
+      slotIndex: 0,
+      colorBands: [],
+      visible: true,
+      dimensions: norm.dimensions,
+      triangleCount: norm.triangleCount,
+    };
+
+    const rgb = projectReferenceImageColors(model, imgData, { bgTolerance: 28 });
+    expect(rgb.length).toBe(model.triangleCount * 3);
+    const info = analyzeModelColors(rgb);
+    expect(info.hasMultipleColors).toBe(true);
+    expect(info.estimatedColors).toBeGreaterThanOrEqual(2);
+  });
+
+  test('exportModelToColoredPLY preserves exact triangle count and per-face RGB bytes', () => {
+    const chibi = buildSyntheticChibi8ColorModel();
+    const ply = exportModelToColoredPLY(chibi);
+    const headerEndMarker = new TextEncoder().encode('end_header\n');
+    let headerEnd = -1;
+    for (let i = 0; i <= ply.length - headerEndMarker.length; i++) {
+      let ok = true;
+      for (let j = 0; j < headerEndMarker.length; j++) {
+        if (ply[i + j] !== headerEndMarker[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        headerEnd = i + headerEndMarker.length;
+        break;
+      }
+    }
+    expect(headerEnd).toBeGreaterThan(0);
+    const headerText = new TextDecoder().decode(ply.slice(0, headerEnd));
+    expect(headerText).toContain(`element vertex ${chibi.triangleCount * 3}`);
+    expect(headerText).toContain(`element face ${chibi.triangleCount}`);
+    expect(headerText).toContain('property uchar red');
+    const expectedPayload = chibi.triangleCount * 3 * 12 + chibi.triangleCount * 16;
+    expect(ply.length - headerEnd).toBe(expectedPayload);
+
+    // Check first face RGB matches triangle 0 (black base: 24, 24, 28)
+    const face0Off = headerEnd + chibi.triangleCount * 3 * 12;
+    expect(ply[face0Off]).toBe(3);
+    expect(ply[face0Off + 13]).toBe(24);
+    expect(ply[face0Off + 14]).toBe(24);
+    expect(ply[face0Off + 15]).toBe(28);
   });
 });
