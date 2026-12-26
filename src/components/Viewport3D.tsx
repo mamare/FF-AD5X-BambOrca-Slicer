@@ -26,7 +26,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { AD5X_SPECS } from '../data/ad5xPresets';
-import { applyRegionsToFaceSlotMap, paintSphericalBrush } from '../engine/meshSegmenter';
+import { applyRegionsToFaceSlotMap, paintSmartCreaseFill, paintSphericalBrush } from '../engine/meshSegmenter';
 import type {
   AppTab,
   FlushSettings,
@@ -327,6 +327,7 @@ export function Viewport3D({
   );
   const [paintSlot, setPaintSlot] = useState<0 | 1 | 2 | 3>(0);
   const [brushRadiusMm, setBrushRadiusMm] = useState<number>(6);
+  const [smartFillAngleDeg, setSmartFillAngleDeg] = useState<number>(28);
   const [paintMinZ, setPaintMinZ] = useState(0);
   const [paintMaxZ, setPaintMaxZ] = useState(5);
   const [cutZ, setCutZ] = useState(6);
@@ -343,6 +344,7 @@ export function Viewport3D({
     paintMode,
     paintSlot,
     brushRadiusMm,
+    smartFillAngleDeg,
     models,
     selectedModelId,
     onSelectModel,
@@ -361,6 +363,7 @@ export function Viewport3D({
     paintMode,
     paintSlot,
     brushRadiusMm,
+    smartFillAngleDeg,
     models,
     selectedModelId,
     onSelectModel,
@@ -676,45 +679,12 @@ export function Viewport3D({
         }
       }
 
-      // 2c) 3D Face/Angle Bucket Painting for 4-color IFS!
-      if (cur.activeTool === 'paint' && cur.paintMode === 'face_bucket' && hit.face && hit.faceIndex != null) {
-        const geo = model.geometry;
-        const posAttr = geo.attributes.position;
-        const triCount = Math.floor(posAttr.count / 3);
-        const clickedNormal = hit.face.normal.clone().normalize();
-        const nextMap: Record<number, 0 | 1 | 2 | 3> = { ...(model.faceSlotMap ?? {}) };
-        const a = new THREE.Vector3();
-        const b = new THREE.Vector3();
-        const c = new THREE.Vector3();
-        const ab = new THREE.Vector3();
-        const ac = new THREE.Vector3();
-        const n = new THREE.Vector3();
-        const clickedCenter = new THREE.Vector3();
-        const ci0 = hit.faceIndex * 3;
-        clickedCenter.set(
-          (posAttr.getX(ci0) + posAttr.getX(ci0 + 1) + posAttr.getX(ci0 + 2)) / 3,
-          (posAttr.getY(ci0) + posAttr.getY(ci0 + 1) + posAttr.getY(ci0 + 2)) / 3,
-          (posAttr.getZ(ci0) + posAttr.getZ(ci0 + 1) + posAttr.getZ(ci0 + 2)) / 3
-        );
-
-        for (let t = 0; t < triCount; t++) {
-          const i0 = t * 3;
-          a.fromBufferAttribute(posAttr, i0);
-          b.fromBufferAttribute(posAttr, i0 + 1);
-          c.fromBufferAttribute(posAttr, i0 + 2);
-          ab.subVectors(b, a);
-          ac.subVectors(c, a);
-          n.crossVectors(ab, ac).normalize();
-
-          // Flood-fill all coplanar/aligned triangles on the same surface plane (angle < 22 deg)
-          if (n.dot(clickedNormal) > 0.92) {
-            const center = new THREE.Vector3().add(a).add(b).add(c).multiplyScalar(1 / 3);
-            const planeDist = Math.abs(center.sub(clickedCenter).dot(clickedNormal));
-            if (planeDist < 1.2) {
-              nextMap[t] = cur.paintSlot;
-            }
-          }
-        }
+      // 2c) Smart Crease Fill (stops at 3D creases + CIE-Lab color boundaries!)
+      if (cur.activeTool === 'paint' && cur.paintMode === 'face_bucket' && hit.faceIndex != null) {
+        const nextMap = paintSmartCreaseFill(model, hit.faceIndex, cur.paintSlot, {
+          maxCreaseAngleDeg: cur.smartFillAngleDeg,
+          respectColors: true,
+        });
         cur.onUpdateModel(mid, { faceSlotMap: nextMap });
         return;
       }
@@ -1511,7 +1481,7 @@ export function Viewport3D({
                   {[
                     { id: 'sphere_brush' as const, label: 'Pincel 3D' },
                     { id: 'region_fill' as const, label: 'Região IA' },
-                    { id: 'face_bucket' as const, label: 'Balde Face' },
+                    { id: 'face_bucket' as const, label: 'Smart Fill' },
                     { id: 'height_band' as const, label: 'Faixa Z' },
                   ].map((pm) => (
                     <button
@@ -1577,8 +1547,20 @@ export function Viewport3D({
               )}
 
               {paintMode === 'face_bucket' && (
-                <div className="text-[11px] text-[#9aa3b2]">
-                  Clique em qualquer superfície plana da peça 3D para preencher faces coplanares com Canal {paintSlot + 1}.
+                <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[#9aa3b2]">
+                  <span className="shrink-0">
+                    Ângulo de Vinco: <strong className="text-[#34d399] font-mono-num">{smartFillAngleDeg}°</strong>
+                  </span>
+                  <input
+                    type="range"
+                    min={12}
+                    max={55}
+                    step={1}
+                    value={smartFillAngleDeg}
+                    onChange={(e) => setSmartFillAngleDeg(Number(e.target.value))}
+                    className="flex-1 min-w-[90px] accent-[#00b36b]"
+                  />
+                  <span className="text-[10px] shrink-0">Preenche até vinco 3D / cor (C{paintSlot + 1})</span>
                 </div>
               )}
 

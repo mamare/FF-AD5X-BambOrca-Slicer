@@ -72,10 +72,13 @@ export async function runAiMeshSegmentation(payload: {
   numParts: number;
   numIfsColors: number;
   backend: string;
+  paletteHex?: string[];
 }): Promise<{
   ok: boolean;
   backendUsed?: string;
   elapsedMs?: number;
+  removedMicroIslands?: number;
+  estimatedConfidencePct?: number;
   regions?: Array<{
     id: number;
     label: string;
@@ -99,6 +102,9 @@ export async function runAiMeshSegmentation(payload: {
     form.append('num_parts', String(payload.numParts));
     form.append('num_ifs_colors', String(payload.numIfsColors));
     form.append('backend', payload.backend || 'auto');
+    if (payload.paletteHex && payload.paletteHex.length >= 2) {
+      form.append('palette_hex', payload.paletteHex.join(','));
+    }
 
     const headers: Record<string, string> = {};
     if (payload.apiKey?.trim()) headers.Authorization = `Bearer ${payload.apiKey.trim()}`;
@@ -122,6 +128,8 @@ export async function runAiMeshSegmentation(payload: {
       ok?: boolean;
       backendUsed?: string;
       elapsedMs?: number;
+      removedMicroIslands?: number;
+      estimatedConfidencePct?: number;
       regions?: Array<{
         id: number;
         label: string;
@@ -140,6 +148,8 @@ export async function runAiMeshSegmentation(payload: {
       ok: Boolean(data.ok),
       backendUsed: data.backendUsed,
       elapsedMs: data.elapsedMs,
+      removedMicroIslands: data.removedMicroIslands,
+      estimatedConfidencePct: data.estimatedConfidencePct,
       regions: data.regions,
       faceSlotMap: data.faceSlotMap,
       error: data.detail,

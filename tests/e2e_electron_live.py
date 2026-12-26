@@ -389,7 +389,58 @@ def test_ai_worker_direct(ply_path: Path, stl_path: Path, expected_tris: int):
     assert ply_tris == expected_tris, f"PLY tri mismatch: {ply_tris} != {expected_tris}"
     ply_colors = {reg["colorHex"] for reg in res_ply["regions"]}
     assert len(ply_colors) >= 4, f"Expected real PLY colors preserved, got: {ply_colors}"
-    print(f"[LIVE] AI Worker PLY PASS: {len(res_ply['regions'])} regions, {ply_tris} tris, colors={sorted(ply_colors)[:6]}")
+    assert res_ply.get("estimatedConfidencePct", 0) >= 60, f"Unexpected low confidence: {res_ply}"
+    print(
+        f"[LIVE] AI Worker PLY PASS: {len(res_ply['regions'])} regions, {ply_tris} tris, "
+        f"conf={res_ply.get('estimatedConfidencePct')}%, islands={res_ply.get('removedMicroIslands')}, colors={sorted(ply_colors)[:6]}"
+    )
+
+    # Locked palette_hex test with shadowed per-face RGB (8 boxes = 12 tris each)
+    palette = ["#18181c", "#ebbe14", "#d72a2a", "#f0f4f8", "#269844", "#d22626", "#f2c8a4", "#82522c"]
+    base_parts = [
+        ((56, 56, 6), (0, 0, 3), (24, 24, 28), 0),
+        ((18, 22, 16), (-14, 0, 14), (235, 190, 20), 1),
+        ((18, 22, 16), (14, 0, 14), (215, 42, 42), 2),
+        ((12, 12, 12), (-14, 0, 26), (240, 244, 248), 3),
+        ((32, 22, 18), (0, 0, 36), (38, 152, 68), 4),
+        ((36, 26, 28), (0, 0, 59), (210, 38, 38), 5),
+        ((32, 28, 24), (0, 0, 85), (242, 200, 164), 6),
+        ((42, 34, 18), (0, -2, 102), (130, 82, 44), 7),
+    ]
+    shadow_tris = []
+    gt_cls = []
+    for (w, d, h), (cx, cy, cz), (r, g, b), cid in base_parts:
+        for idx_t, tri in enumerate(_make_box_tris(w, d, h, cx, cy, cz)):
+            # Apply strong ±28% shading to verify CIE-Lab shadow tolerance
+            shade = 0.72 + 0.56 * ((idx_t % 5) / 4.0)
+            srgb = (
+                min(255, max(0, int(r * shade))),
+                min(255, max(0, int(g * shade))),
+                min(255, max(0, int(b * shade))),
+            )
+            shadow_tris.append((tri, srgb))
+            gt_cls.append(cid)
+    shadow_ply = FIXTURE_DIR / "boneco_shadowed_8color.ply"
+    _write_colored_ply(shadow_ply, shadow_tris)
+    res_pal = _post_multipart(
+        "http://127.0.0.1:8765/segment",
+        "file",
+        shadow_ply.name,
+        shadow_ply.read_bytes(),
+        {"num_parts": "8", "num_ifs_colors": "4", "backend": "auto", "palette_hex": ",".join(palette)},
+    )
+    assert res_pal["ok"] is True
+    correct = 0
+    for reg in res_pal["regions"]:
+        counts = {}
+        for ti in reg["triangleIndices"]:
+            c = gt_cls[ti]
+            counts[c] = counts.get(c, 0) + 1
+        correct += max(counts.values()) if counts else 0
+    acc = correct / len(gt_cls)
+    assert acc >= 0.80, f"Expected shadowed PLY locked-palette accuracy >= 80%, got {acc*100:.1f}%"
+    assert res_pal.get("estimatedConfidencePct", 0) >= 75, f"Expected confidence >= 75%, got {res_pal.get('estimatedConfidencePct')}"
+    print(f"[LIVE] AI Worker Shadowed PLY + Locked Palette PASS: acc={acc*100:.1f}%, conf={res_pal.get('estimatedConfidencePct')}%")
 
     res_stl = _post_multipart(
         "http://127.0.0.1:8765/segment",
@@ -537,6 +588,7 @@ def main():
             seg_aside.locator("button", has_text="Gerar").filter(has_text="peças").first.click()
             page.wait_for_timeout(1600)
             assert "Visualizar" in page.locator("header").inner_text()
+            assert "Guardião AD5X" in page.locator("aside").first.inner_text(), "Expected Guardião AD5X pre-flight card in Preview!"
             page.get_by_role("button", name="Preparar").click()
             page.wait_for_timeout(600)
             assert page.locator("[data-plate-btn='2']").count() > 0, "Expected multi-plate switcher button for Mesa 2!"

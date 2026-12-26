@@ -413,6 +413,7 @@ function registerIpcHandlers(): void {
         numParts: number;
         numIfsColors: number;
         backend: string;
+        paletteHex?: string[];
       }
     ) => runAiMeshSegmentation(payload)
   );

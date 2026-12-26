@@ -23,7 +23,9 @@ import {
   applyRegionsToFaceSlotMap,
   autoSegmentMesh,
   buildPlateSummaryFromRegions,
+  cleanupModelMicroIslands,
   exportModelToColoredPLY,
+  extractPhotoPalette,
   extractRegionsToMultipartModels,
   planMultiColorPlates,
   projectReferenceImageColors,
@@ -84,6 +86,8 @@ export function AutoSegmentPanel({
   onToast,
 }: AutoSegmentPanelProps) {
   const imgInputRef = useRef<HTMLInputElement>(null);
+  const extraImgInputRef = useRef<HTMLInputElement>(null);
+  const extraViewTargetRef = useRef<'back' | 'left' | 'right'>('back');
   const refImageUrlRef = useRef<string>('');
 
   const colorInfo = useMemo(() => analyzeModelColors(model?.triangleColorsRgb), [model?.triangleColorsRgb]);
@@ -106,12 +110,26 @@ export function AutoSegmentPanel({
   const [angleThreshold, setAngleThreshold] = useState<number>(32);
   const [running, setRunning] = useState(false);
 
-  // Reference image -> Vertex Colors state
+  // Reference image -> Multi-View Vertex Colors state
   const [refImageUrl, setRefImageUrl] = useState<string>('');
   const [refImageData, setRefImageData] = useState<ImageData | null>(null);
+  const [extraViews, setExtraViews] = useState<{
+    back?: ImageData | null;
+    left?: ImageData | null;
+    right?: ImageData | null;
+  }>({});
   const [refYawDeg, setRefYawDeg] = useState<number>(0);
   const [refFlipX, setRefFlipX] = useState<boolean>(false);
   const [refBgTol, setRefBgTol] = useState<number>(28);
+
+  // Locked Target Filament Palette (CIE-Lab anti-muddy colors)
+  const [lockPalette, setLockPalette] = useState<boolean>(false);
+  const [paletteColors, setPaletteColors] = useState<Array<{ hex: string; active: boolean }>>([]);
+  const [newPaletteHex, setNewPaletteHex] = useState<string>('#ef4444');
+
+  // Quality & micro-island stats from last run
+  const [lastConfidencePct, setLastConfidencePct] = useState<number | null>(null);
+  const [lastRemovedIslands, setLastRemovedIslands] = useState<number>(0);
 
   // RTX 3060 / Cloud GPU Worker health
   const [gpuHealth, setGpuHealth] = useState<AiSegmenterHealth | null>(null);
@@ -136,9 +154,12 @@ export function AutoSegmentPanel({
     revokeRefImageUrl();
     setRefImageUrl('');
     setRefImageData(null);
+    setExtraViews({});
     setShowPhotoInColored(false);
     setShowPhotoAdjust(false);
     setShowFineTune(false);
+    setLastConfidencePct(null);
+    setLastRemovedIslands(0);
 
     const info = analyzeModelColors(model?.triangleColorsRgb);
     setMethod(info.hasMultipleColors ? 'glb_texture_colors' : 'smart_parts');
@@ -147,6 +168,8 @@ export function AutoSegmentPanel({
         ? model.segmentedRegions.length
         : info.estimatedColors
     );
+    setPaletteColors(info.palettePreview.map((hex) => ({ hex, active: true })));
+    setLockPalette(false);
     setStep(model?.segmentedRegions && model.segmentedRegions.length > 0 ? 2 : 1);
   }, [model?.id]);
 
@@ -209,9 +232,7 @@ export function AutoSegmentPanel({
     setTargetParts((prev) => Math.max(2, Math.min(maxLimit, prev + delta)));
   };
 
-  const handleReferenceImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const decodeImageFileToData = (file: File, onDone: (data: ImageData, url: string) => void) => {
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
@@ -224,12 +245,8 @@ export function AutoSegmentPanel({
       canvas.height = h;
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       if (ctx) {
-        revokeRefImageUrl();
-        refImageUrlRef.current = url;
         ctx.drawImage(img, 0, 0, w, h);
-        setRefImageData(ctx.getImageData(0, 0, w, h));
-        setRefImageUrl(url);
-        onToast('Foto carregada! Clique em "Aplicar foto e analisar".');
+        onDone(ctx.getImageData(0, 0, w, h), url);
       } else {
         URL.revokeObjectURL(url);
       }
@@ -239,7 +256,43 @@ export function AutoSegmentPanel({
       onToast('Não foi possível abrir esta imagem.', 'err');
     };
     img.src = url;
+  };
+
+  const handleReferenceImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    decodeImageFileToData(file, (imgData, url) => {
+      revokeRefImageUrl();
+      refImageUrlRef.current = url;
+      setRefImageData(imgData);
+      setRefImageUrl(url);
+      const extracted = extractPhotoPalette(imgData, 8, refBgTol);
+      if (extracted.length >= 2) {
+        setPaletteColors(extracted.map((hex) => ({ hex, active: true })));
+        setTargetParts(extracted.length);
+      }
+      onToast('Foto carregada! Revise a paleta sugerida ou clique em "Aplicar foto e analisar".');
+    });
     e.target.value = '';
+  };
+
+  const handleExtraViewFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const viewKey = extraViewTargetRef.current;
+    decodeImageFileToData(file, (imgData, url) => {
+      URL.revokeObjectURL(url);
+      setExtraViews((prev) => ({ ...prev, [viewKey]: imgData }));
+      const label = viewKey === 'back' ? 'Costas' : viewKey === 'left' ? 'Esquerda' : 'Direita';
+      onToast(`Vista ${label} adicionada! Clique em "Aplicar foto e analisar".`);
+    });
+    e.target.value = '';
+  };
+
+  const getActiveLockedPalette = (): string[] | undefined => {
+    if (!lockPalette) return undefined;
+    const active = paletteColors.filter((c) => c.active).map((c) => c.hex);
+    return active.length >= 2 ? active : undefined;
   };
 
   const handleApplyPhotoAndSegment = () => {
@@ -250,16 +303,21 @@ export function AutoSegmentPanel({
         yawDeg: refYawDeg,
         mirrorFlipX: refFlipX,
         bgTolerance: refBgTol,
+        multiViews: extraViews,
+        snapToCreases: true,
       });
       const projectedInfo = analyzeModelColors(rgb);
+      const locked = getActiveLockedPalette();
       const result = autoSegmentMesh(
         { ...model, triangleColorsRgb: rgb },
         {
           method: 'glb_texture_colors',
           angleThresholdDeg: angleThreshold,
-          targetParts: projectedInfo.estimatedColors,
+          targetParts: locked ? locked.length : projectedInfo.estimatedColors,
           maxColorsPerPlate,
           minimizeSwaps: true,
+          lockedPaletteHex: locked,
+          cleanMicroIslands: true,
         }
       );
 
@@ -268,7 +326,12 @@ export function AutoSegmentPanel({
         segmentedRegions: result.regions,
         faceSlotMap: result.faceSlotMap,
       });
-      setTargetParts(projectedInfo.estimatedColors);
+      if (!locked && projectedInfo.palettePreview.length >= 2) {
+        setPaletteColors(projectedInfo.palettePreview.map((hex) => ({ hex, active: true })));
+      }
+      setLastConfidencePct(result.estimatedConfidencePct ?? null);
+      setLastRemovedIslands(result.removedMicroIslands ?? 0);
+      setTargetParts(locked ? locked.length : projectedInfo.estimatedColors);
       setMethod('glb_texture_colors');
       onColorViewModeChange('real_colors');
       setStep(2);
@@ -282,11 +345,27 @@ export function AutoSegmentPanel({
     }
   };
 
+  const handleCleanMicroIslands = () => {
+    if (!model) return;
+    const cleaned = cleanupModelMicroIslands(model, 0.6);
+    onUpdateModel(model.id, {
+      faceSlotMap: cleaned.faceSlotMap,
+      segmentedRegions: cleaned.segmentedRegions,
+    });
+    setLastRemovedIslands((prev) => prev + cleaned.removedCount);
+    onToast(
+      cleaned.removedCount > 0
+        ? `${cleaned.removedCount} micro-ilha(s) < 0.6 mm² mesclada(s) na cor vizinha!`
+        : 'Nenhuma micro-ilha encontrada — peça já está limpa!'
+    );
+  };
+
   const handleRunSegmentation = async (requestedMethod: SegmentationMethod) => {
     if (!model) {
       onToast('Selecione um modelo 3D na mesa primeiro.', 'err');
       return;
     }
+    const locked = getActiveLockedPalette();
     setRunning(true);
     try {
       if (requestedMethod === 'neural_gpu') {
@@ -298,6 +377,8 @@ export function AutoSegmentPanel({
           ok: boolean;
           backendUsed?: string;
           elapsedMs?: number;
+          removedMicroIslands?: number;
+          estimatedConfidencePct?: number;
           regions?: SegmentedRegion[];
           faceSlotMap?: Record<number, 0 | 1 | 2 | 3>;
           error?: string;
@@ -309,9 +390,10 @@ export function AutoSegmentPanel({
             apiKey: aiSettings.apiKey,
             modelBytes: payloadBytes,
             fileName: payloadName,
-            numParts: targetParts,
+            numParts: locked ? locked.length : targetParts,
             numIfsColors: maxColorsPerPlate,
             backend: aiSettings.backend,
+            paletteHex: locked,
           });
         } else {
           try {
@@ -320,9 +402,10 @@ export function AutoSegmentPanel({
             const copy = new Uint8Array(payloadBytes.byteLength);
             copy.set(payloadBytes);
             form.append('file', new Blob([copy.buffer], { type: 'application/octet-stream' }), payloadName);
-            form.append('num_parts', String(targetParts));
+            form.append('num_parts', String(locked ? locked.length : targetParts));
             form.append('num_ifs_colors', String(maxColorsPerPlate));
             form.append('backend', aiSettings.backend || 'auto');
+            if (locked && locked.length >= 2) form.append('palette_hex', locked.join(','));
             const headers: Record<string, string> = {};
             if (aiSettings.apiKey?.trim()) headers.Authorization = `Bearer ${aiSettings.apiKey.trim()}`;
             const resp = await fetch(`${base}/segment`, { method: 'POST', headers, body: form });
@@ -352,6 +435,8 @@ export function AutoSegmentPanel({
               segmentedRegions: validRegions,
               faceSlotMap: applyRegionsToFaceSlotMap(validRegions),
             });
+            setLastConfidencePct(res.estimatedConfidencePct ?? null);
+            setLastRemovedIslands(res.removedMicroIslands ?? 0);
             onColorViewModeChange('real_colors');
             setStep(2);
             onToast(
@@ -383,12 +468,16 @@ export function AutoSegmentPanel({
         targetParts: effectiveMethod === 'glb_texture_colors' ? Math.min(12, targetParts) : targetParts,
         maxColorsPerPlate,
         minimizeSwaps: true,
+        lockedPaletteHex: effectiveMethod === 'glb_texture_colors' ? locked : undefined,
+        cleanMicroIslands: true,
       });
 
       onUpdateModel(model.id, {
         segmentedRegions: result.regions,
         faceSlotMap: result.faceSlotMap,
       });
+      setLastConfidencePct(result.estimatedConfidencePct ?? null);
+      setLastRemovedIslands(result.removedMicroIslands ?? 0);
       onColorViewModeChange('real_colors');
       setStep(2);
       onToast(
@@ -442,6 +531,57 @@ export function AutoSegmentPanel({
     onClose();
   };
 
+  const renderLockedPalette = () =>
+    paletteColors.length > 0 ? (
+      <div className="p-2 rounded bg-[#14161a] border border-[#2a2f3a] space-y-1.5 text-[10px]">
+        <label className="flex items-center gap-1.5 text-[#cbd5e1] cursor-pointer">
+          <input
+            type="checkbox"
+            checked={lockPalette}
+            onChange={(e) => setLockPalette(e.target.checked)}
+            className="accent-[#00b36b]"
+          />
+          <span>Travar paleta alvo (evita cores intermediárias)</span>
+        </label>
+        <div className="flex flex-wrap items-center gap-1">
+          {paletteColors.map((pc, idx) => (
+            <button
+              key={`${pc.hex}_${idx}`}
+              type="button"
+              onClick={() =>
+                setPaletteColors((prev) =>
+                  prev.map((item, i) => (i === idx ? { ...item, active: !item.active } : item))
+                )
+              }
+              title={`${pc.hex} (${pc.active ? 'ativa — clique para desativar' : 'inativa'})`}
+              className={`w-5 h-5 rounded border cursor-pointer transition-opacity ${
+                pc.active ? 'border-white/60 opacity-100' : 'border-white/15 opacity-25'
+              }`}
+              style={{ backgroundColor: pc.hex }}
+            />
+          ))}
+          <input
+            type="color"
+            value={newPaletteHex}
+            onChange={(e) => setNewPaletteHex(e.target.value)}
+            className="w-5 h-5 rounded border-0 bg-transparent cursor-pointer"
+            title="Escolher nova cor de filamento"
+          />
+          <button
+            type="button"
+            onClick={() =>
+              setPaletteColors((prev) =>
+                prev.length >= 12 ? prev : [...prev, { hex: newPaletteHex, active: true }]
+              )
+            }
+            className="px-1.5 py-0.5 rounded bg-[#252b38] hover:bg-[#313a4b] text-[#34d399] font-semibold cursor-pointer"
+          >
+            + Cor
+          </button>
+        </div>
+      </div>
+    ) : null;
+
   const renderPhotoUploader = (accentBorder = false) => (
     <div
       className={`p-3 rounded-lg bg-[#1c2029] border space-y-2.5 ${
@@ -482,6 +622,42 @@ export function AutoSegmentPanel({
 
       {refImageData && (
         <div className="space-y-2 pt-0.5">
+          <div className="space-y-1">
+            <span className="text-[10px] text-[#9aa3b2] block">
+              Vistas extras (opcional — +precisão costas/laterais):
+            </span>
+            <div className="grid grid-cols-3 gap-1">
+              {(
+                [
+                  { key: 'back' as const, label: 'Costas' },
+                  { key: 'left' as const, label: 'Esq.' },
+                  { key: 'right' as const, label: 'Dir.' },
+                ] as const
+              ).map((v) => {
+                const attached = Boolean(extraViews[v.key]);
+                return (
+                  <button
+                    key={v.key}
+                    type="button"
+                    onClick={() => {
+                      extraViewTargetRef.current = v.key;
+                      extraImgInputRef.current?.click();
+                    }}
+                    className={`py-1 px-1.5 rounded text-[10px] font-medium border cursor-pointer truncate ${
+                      attached
+                        ? 'bg-[#00b36b]/15 border-[#00b36b]/45 text-[#34d399]'
+                        : 'bg-[#14161a] border-[#2e3442] text-[#cbd5e1] hover:bg-[#252b38]'
+                    }`}
+                  >
+                    {attached ? `✓ ${v.label}` : `+ ${v.label}`}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {renderLockedPalette()}
+
           <button
             onClick={handleApplyPhotoAndSegment}
             disabled={running}
@@ -557,6 +733,14 @@ export function AutoSegmentPanel({
         type="file"
         accept="image/png,image/jpeg,image/webp"
         onChange={handleReferenceImageFile}
+        className="hidden"
+      />
+      <input
+        ref={extraImgInputRef}
+        type="file"
+        accept="image/*"
+        data-photo-input="extra"
+        onChange={handleExtraViewFile}
         className="hidden"
       />
 
@@ -645,6 +829,8 @@ export function AutoSegmentPanel({
                 <p className="text-[11px] text-[#9aa3b2] leading-snug">
                   O assistente agrupa automaticamente as cores em mesas de até {maxColorsPerPlate} cores IFS da AD5X.
                 </p>
+
+                {renderLockedPalette()}
 
                 <div className="flex items-center justify-between bg-[#14161a] border border-[#2a2f3a] rounded-lg px-3 py-2">
                   <span className="text-[11px] text-[#cbd5e1] font-medium">Cores / Partes</span>
@@ -818,6 +1004,7 @@ export function AutoSegmentPanel({
                         >
                           <option value="auto">Auto (Melhor GPU)</option>
                           <option value="hunyuan_p3sam">Hunyuan3D-Part</option>
+                          <option value="sam2_multiview">SAM2 Multi-Vista (RTX 3060)</option>
                           <option value="partfield">NVIDIA PartField</option>
                           <option value="spectral_cuda">Spectral CUDA</option>
                         </select>
@@ -903,6 +1090,34 @@ export function AutoSegmentPanel({
                   {plateSummary.length === 1 ? 'mesa' : 'mesas'} AD5X
                 </div>
                 <Layers className="w-4 h-4 text-[#34d399] shrink-0" />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {lastConfidencePct !== null && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded font-mono-num font-bold ${
+                        lastConfidencePct >= 80
+                          ? 'bg-[#00b36b]/20 text-[#34d399]'
+                          : 'bg-[#f59e0b]/20 text-[#fbbf24]'
+                      }`}
+                    >
+                      Precisão est. {lastConfidencePct}% • Meta ≥ 80%
+                    </span>
+                  )}
+                  {lastRemovedIslands > 0 && (
+                    <span className="text-[#9aa3b2] font-mono-num">
+                      {lastRemovedIslands} micro-ilha(s) limpa(s)
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCleanMicroIslands}
+                  className="px-2 py-0.5 rounded bg-[#252b38] hover:bg-[#313a4b] border border-[#3a4356] text-[#cbd5e1] text-[10px] font-semibold cursor-pointer"
+                >
+                  Limpar Micro-Ilhas
+                </button>
               </div>
 
               <div className="flex items-center gap-1 bg-[#1b1f28] p-0.5 rounded-md border border-[#2d3444]">

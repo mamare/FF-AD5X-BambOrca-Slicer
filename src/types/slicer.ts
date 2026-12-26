@@ -181,7 +181,7 @@ export type SegmentationMethod =
   | 'relief_emboss'
   | 'height_zones'
   | 'neural_gpu';
-export type AiSegmenterBackend = 'auto' | 'hunyuan_p3sam' | 'partfield' | 'spectral_cuda';
+export type AiSegmenterBackend = 'auto' | 'hunyuan_p3sam' | 'sam2_multiview' | 'partfield' | 'spectral_cuda';
 
 export interface AiSegmenterHealth {
   online: boolean;
@@ -512,10 +512,13 @@ export interface ElectronBridgeAPI {
     numParts: number;
     numIfsColors: number;
     backend: AiSegmenterBackend;
+    paletteHex?: string[];
   }) => Promise<{
     ok: boolean;
     backendUsed?: string;
     elapsedMs?: number;
+    removedMicroIslands?: number;
+    estimatedConfidencePct?: number;
     regions?: SegmentedRegion[];
     faceSlotMap?: Record<number, 0 | 1 | 2 | 3>;
     error?: string;

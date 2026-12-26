@@ -9,6 +9,9 @@ export interface AutoSegmentOptions {
   targetParts: number; // Unlimited 2..16 colors/parts (NOT limited to 4!)
   maxColorsPerPlate?: number; // Default 4 for AD5X IFS
   minimizeSwaps?: boolean;
+  lockedPaletteHex?: string[]; // Optional fixed filament palette (prevents muddy intermediate colors)
+  cleanMicroIslands?: boolean; // Default true: merges tiny < 0.6mm² speckles into neighbor label
+  minIslandAreaMm2?: number; // Default 0.6
 }
 
 export interface AutoSegmentResult {
@@ -16,6 +19,8 @@ export interface AutoSegmentResult {
   faceSlotMap: Record<number, 0 | 1 | 2 | 3>;
   plateSummary: PlatePlanSummary[];
   elapsedMs: number;
+  removedMicroIslands?: number;
+  estimatedConfidencePct?: number;
 }
 
 export interface PlatePlanSummary {
@@ -64,13 +69,58 @@ function rgbToHex(r: number, g: number, b: number): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
-/** Redmean perceptual RGB squared distance (fast CIELAB approximation). */
-function colorDist2(r1: number, g1: number, b1: number, r2: number, g2: number, b2: number): number {
-  const rMean = (r1 + r2) * 0.5;
-  const dr = r1 - r2;
-  const dg = g1 - g2;
-  const db = b1 - b2;
-  return (2 + rMean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rMean) / 256) * db * db;
+/** Parses `#rgb` or `#rrggbb` into `[r, g, b]` in 0..255. */
+export function hexToRgb(hex: string): [number, number, number] {
+  const clean = hex.trim().replace(/^#/, '');
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean.slice(0, 6);
+  const val = parseInt(full || '808080', 16);
+  return [(val >> 16) & 255, (val >> 8) & 255, val & 255];
+}
+
+function srgbToLinear(u8: number): number {
+  const s = Math.max(0, Math.min(1, u8 / 255));
+  return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+}
+
+function labF(t: number): number {
+  return t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+}
+
+/** Converts sRGB (0..255) to CIE L*a*b* (D65 illuminant). */
+export function rgbToLab(r: number, g: number, b: number): [number, number, number] {
+  const rl = srgbToLinear(r);
+  const gl = srgbToLinear(g);
+  const bl = srgbToLinear(b);
+  // sRGB -> XYZ D65 normalized to reference white (0.95047, 1.00000, 1.08883)
+  const x = (rl * 0.4124564 + gl * 0.3575761 + bl * 0.1804375) / 0.95047;
+  const y = (rl * 0.2126729 + gl * 0.7151522 + bl * 0.0721750) / 1.0;
+  const z = (rl * 0.0193339 + gl * 0.1191920 + bl * 0.9503041) / 1.08883;
+  const fx = labF(x);
+  const fy = labF(y);
+  const fz = labF(z);
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
+
+/**
+ * Shadow-tolerant CIE-Lab squared distance.
+ * - For chromatic colors (red hoodie in shadow vs lit red), lowers L* weight to 0.48 so baked AO/shading merges cleanly.
+ * - For achromatic pairs (black vs gray vs white), keeps full L* weight = 1.0 so neutral filaments stay separated.
+ */
+export function labAlbedoDist2(
+  lab1: [number, number, number],
+  lab2: [number, number, number],
+  shadowTolerance = true
+): number {
+  const dL = lab1[0] - lab2[0];
+  const da = lab1[1] - lab2[1];
+  const db = lab1[2] - lab2[2];
+  if (!shadowTolerance) {
+    return dL * dL + da * da + db * db;
+  }
+  const c1 = Math.hypot(lab1[1], lab1[2]);
+  const c2 = Math.hypot(lab2[1], lab2[2]);
+  const wL = c1 > 14 || c2 > 14 ? 0.48 : 1.0;
+  return wL * wL * dL * dL + da * da + db * db;
 }
 
 export interface ModelColorAnalysis {
@@ -80,9 +130,9 @@ export interface ModelColorAnalysis {
 }
 
 /**
- * Inspects per-triangle RGB colors to determine whether a model has multiple distinct
- * colors (e.g. textured GLB/GLTF or projected reference colors) and estimates a sensible
- * starting cluster count for 1-click auto-segmentation.
+ * Inspects per-triangle RGB colors in shadow-tolerant CIE-Lab space to determine whether a model
+ * has multiple distinct filament colors (ignoring baked lighting/AO shadows) and estimates a
+ * sensible starting cluster count for 1-click auto-segmentation.
  */
 export function analyzeModelColors(rgb?: Uint8Array): ModelColorAnalysis {
   if (!rgb || rgb.length < 9) {
@@ -112,26 +162,27 @@ export function analyzeModelColors(rgb?: Uint8Array): ModelColorAnalysis {
     sampleCount++;
   }
 
-  const minBucketCount = Math.max(2, Math.floor(sampleCount * 0.005));
+  const minBucketCount = Math.max(2, Math.floor(sampleCount * 0.004));
   const allBuckets = Array.from(buckets.values());
   const filtered = allBuckets.filter((bk) => bk.count >= minBucketCount);
   const candidates = (filtered.length > 0 ? filtered : allBuckets).sort((a, b) => b.count - a.count);
 
-  const picked: Array<[number, number, number]> = [];
+  const picked: Array<{ rgb: [number, number, number]; lab: [number, number, number] }> = [];
   for (const bk of candidates) {
     if (picked.length >= 12) break;
     const avgR = bk.sumR / bk.count;
     const avgG = bk.sumG / bk.count;
     const avgB = bk.sumB / bk.count;
+    const lab = rgbToLab(avgR, avgG, avgB);
     let distinct = true;
-    for (const [pr, pg, pb] of picked) {
-      if (colorDist2(avgR, avgG, avgB, pr, pg, pb) < 10500) {
+    for (const p of picked) {
+      if (labAlbedoDist2(lab, p.lab, true) < 340) {
         distinct = false;
         break;
       }
     }
     if (distinct) {
-      picked.push([avgR, avgG, avgB]);
+      picked.push({ rgb: [avgR, avgG, avgB], lab });
     }
   }
 
@@ -139,7 +190,7 @@ export function analyzeModelColors(rgb?: Uint8Array): ModelColorAnalysis {
   return {
     hasMultipleColors,
     estimatedColors: hasMultipleColors ? Math.max(2, Math.min(12, picked.length)) : 6,
-    palettePreview: picked.map(([r, g, b]) => rgbToHex(r, g, b)),
+    palettePreview: picked.map((p) => rgbToHex(p.rgb[0], p.rgb[1], p.rgb[2])),
   };
 }
 
@@ -437,8 +488,250 @@ function labelRegion(
 }
 
 /**
+ * Removes tiny disconnected color/part islands (< minIslandAreaMm2 and < 35% of that label's total area)
+ * by merging them into the adjacent label sharing the longest boundary (cuts useless IFS filament swaps).
+ */
+export function cleanupRegionMicroIslands(
+  tris: RawTri[],
+  neighbors: number[][],
+  labels: Int32Array,
+  k: number,
+  minIslandAreaMm2 = 0.6
+): { labels: Int32Array<ArrayBuffer>; removedCount: number } {
+  const triCount = tris.length;
+  const out = new Int32Array(labels);
+  if (triCount === 0 || k <= 1) return { labels: out, removedCount: 0 };
+
+  const labelArea = new Float64Array(k);
+  for (let t = 0; t < triCount; t++) {
+    const l = out[t];
+    if (l >= 0 && l < k) labelArea[l] += tris[t].area;
+  }
+
+  const visited = new Uint8Array(triCount);
+  const queue = new Int32Array(triCount);
+  const neighborVotes = new Map<number, number>();
+  let removedCount = 0;
+
+  for (let start = 0; start < triCount; start++) {
+    if (visited[start]) continue;
+    const lbl = out[start];
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visited[start] = 1;
+    let compArea = 0;
+    neighborVotes.clear();
+
+    while (head < tail) {
+      const cur = queue[head++];
+      compArea += tris[cur].area;
+      const nbs = neighbors[cur];
+      for (let j = 0; j < nbs.length; j++) {
+        const nb = nbs[j];
+        const nbLbl = out[nb];
+        if (nbLbl === lbl) {
+          if (!visited[nb]) {
+            visited[nb] = 1;
+            queue[tail++] = nb;
+          }
+        } else if (nbLbl >= 0 && nbLbl < k) {
+          neighborVotes.set(nbLbl, (neighborVotes.get(nbLbl) ?? 0) + 1);
+        }
+      }
+    }
+
+    if (
+      neighborVotes.size > 0 &&
+      compArea < minIslandAreaMm2 &&
+      compArea < (labelArea[lbl] ?? compArea) * 0.35
+    ) {
+      let bestLbl = lbl;
+      let bestVotes = -1;
+      for (const [cand, v] of neighborVotes.entries()) {
+        if (v > bestVotes) {
+          bestVotes = v;
+          bestLbl = cand;
+        }
+      }
+      if (bestLbl !== lbl) {
+        for (let i = 0; i < tail; i++) {
+          out[queue[i]] = bestLbl;
+        }
+        labelArea[lbl] = Math.max(0, labelArea[lbl] - compArea);
+        labelArea[bestLbl] += compArea;
+        removedCount++;
+      }
+    }
+  }
+
+  return { labels: out, removedCount };
+}
+
+/** Counts tiny disconnected painted islands in a model's `faceSlotMap` (used by Printability Guard). */
+export function countModelMicroIslands(model: SceneModel, minIslandAreaMm2 = 0.6): number {
+  if (!model.faceSlotMap) return 0;
+  const posAttr = model.geometry.attributes.position;
+  const triCount = Math.floor(posAttr.count / 3);
+  if (triCount === 0) return 0;
+  const { tris, neighbors } = buildTriangleGraph(posAttr);
+  const scaleArea = Math.max(0.01, Math.abs(model.scale[0] * model.scale[1]));
+  const scaledTris =
+    Math.abs(scaleArea - 1) > 0.01 ? tris.map((tr) => ({ ...tr, area: tr.area * scaleArea })) : tris;
+  const labels = new Int32Array(triCount);
+  for (let t = 0; t < triCount; t++) {
+    labels[t] = model.faceSlotMap[t] ?? model.slotIndex;
+  }
+  return cleanupRegionMicroIslands(scaledTris, neighbors, labels, 4, minIslandAreaMm2).removedCount;
+}
+
+/** Cleans tiny disconnected islands (< minIslandAreaMm2) from a model's `faceSlotMap` and `segmentedRegions`. */
+export function cleanupModelMicroIslands(
+  model: SceneModel,
+  minIslandAreaMm2 = 0.6
+): { faceSlotMap: Record<number, 0 | 1 | 2 | 3>; segmentedRegions?: SegmentedRegion[]; removedCount: number } {
+  const posAttr = model.geometry.attributes.position;
+  const triCount = Math.floor(posAttr.count / 3);
+  if (triCount === 0) {
+    return { faceSlotMap: { ...(model.faceSlotMap ?? {}) }, segmentedRegions: model.segmentedRegions, removedCount: 0 };
+  }
+  const { tris, neighbors, totalArea } = buildTriangleGraph(posAttr);
+  const scaleArea = Math.max(0.01, Math.abs(model.scale[0] * model.scale[1]));
+  const effMinArea = minIslandAreaMm2 / scaleArea;
+
+  if (model.segmentedRegions && model.segmentedRegions.length >= 2) {
+    const k = model.segmentedRegions.length;
+    const labels = new Int32Array(triCount);
+    model.segmentedRegions.forEach((r, idx) => {
+      for (const ti of r.triangleIndices) {
+        if (ti >= 0 && ti < triCount) labels[ti] = idx;
+      }
+    });
+    const cleaned = cleanupRegionMicroIslands(tris, neighbors, labels, k, effMinArea);
+    const buckets: number[][] = Array.from({ length: k }, () => []);
+    for (let t = 0; t < triCount; t++) {
+      const idx = cleaned.labels[t];
+      if (idx >= 0 && idx < k) buckets[idx].push(t);
+    }
+    const nextRegions: SegmentedRegion[] = model.segmentedRegions
+      .map((r, idx) => {
+        const indices = buckets[idx];
+        const area = indices.reduce((acc, ti) => acc + tris[ti].area, 0);
+        return {
+          ...r,
+          triangleIndices: indices,
+          areaPercent: Number(((area / Math.max(1e-5, totalArea)) * 100).toFixed(1)),
+        };
+      })
+      .filter((r) => r.triangleIndices.length > 0);
+    return {
+      faceSlotMap: applyRegionsToFaceSlotMap(nextRegions),
+      segmentedRegions: nextRegions,
+      removedCount: cleaned.removedCount,
+    };
+  }
+
+  const labels = new Int32Array(triCount);
+  for (let t = 0; t < triCount; t++) {
+    labels[t] = model.faceSlotMap?.[t] ?? model.slotIndex;
+  }
+  const cleaned = cleanupRegionMicroIslands(tris, neighbors, labels, 4, effMinArea);
+  const nextMap: Record<number, 0 | 1 | 2 | 3> = {};
+  for (let t = 0; t < triCount; t++) {
+    nextMap[t] = Math.max(0, Math.min(3, cleaned.labels[t])) as 0 | 1 | 2 | 3;
+  }
+  return { faceSlotMap: nextMap, segmentedRegions: model.segmentedRegions, removedCount: cleaned.removedCount };
+}
+
+function estimateSegmentationConfidence(
+  tris: RawTri[],
+  neighbors: number[][],
+  labels: Int32Array,
+  centersLab: Array<[number, number, number]> | null,
+  triLab: Float32Array | null,
+  k: number
+): number {
+  const triCount = tris.length;
+  if (triCount === 0 || k <= 1) return 90;
+
+  // 1) Boundary alignment with 3D creases (smooth edges staying same label, creases hosting cuts)
+  let totalBoundaryEdges = 0;
+  let creaseAlignedEdges = 0;
+  for (let t = 0; t < triCount; t++) {
+    const l0 = labels[t];
+    const nbs = neighbors[t];
+    for (let j = 0; j < nbs.length; j++) {
+      const nb = nbs[j];
+      if (nb <= t) continue;
+      if (labels[nb] !== l0) {
+        totalBoundaryEdges++;
+        const dot = Math.max(-1, Math.min(1, tris[t].nx * tris[nb].nx + tris[t].ny * tris[nb].ny + tris[t].nz * tris[nb].nz));
+        if (Math.acos(dot) >= 0.35) creaseAlignedEdges++;
+      }
+    }
+  }
+  const creaseScore = totalBoundaryEdges > 0 ? creaseAlignedEdges / totalBoundaryEdges : 0.7;
+
+  // 2) Color Lab Silhouette separation score (compactness vs each cluster's own nearest neighbor)
+  let colorScore = 0.80;
+  if (centersLab && triLab && centersLab.length >= 2) {
+    const stride = Math.max(1, Math.floor(triCount / 2000));
+    let sumSil = 0;
+    let cnt = 0;
+    for (let t = 0; t < triCount; t += stride) {
+      const c = labels[t];
+      if (c < 0 || c >= centersLab.length) continue;
+      const lab: [number, number, number] = [triLab[t * 3], triLab[t * 3 + 1], triLab[t * 3 + 2]];
+      const dOwn = Math.sqrt(labAlbedoDist2(lab, centersLab[c], true));
+      let dNear = Infinity;
+      for (let j = 0; j < centersLab.length; j++) {
+        if (j === c) continue;
+        const dj = Math.sqrt(labAlbedoDist2(lab, centersLab[j], true));
+        if (dj < dNear) dNear = dj;
+      }
+      const denom = Math.max(1e-3, Math.max(dOwn, dNear));
+      sumSil += (dNear - dOwn) / denom;
+      cnt++;
+    }
+    const meanSil = cnt > 0 ? sumSil / cnt : 0.6;
+    // Map silhouette [-0.1..1.0] into honest accuracy estimate [0.45..0.98]
+    colorScore = Math.max(0.45, Math.min(0.98, 0.50 + meanSil * 0.48));
+  }
+
+  // 3) Low fragmentation score (connected components vs k)
+  const visited = new Uint8Array(triCount);
+  const queue = new Int32Array(triCount);
+  let components = 0;
+  for (let start = 0; start < triCount; start++) {
+    if (visited[start]) continue;
+    components++;
+    const lbl = labels[start];
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visited[start] = 1;
+    while (head < tail) {
+      const cur = queue[head++];
+      const nbs = neighbors[cur];
+      for (let j = 0; j < nbs.length; j++) {
+        const nb = nbs[j];
+        if (!visited[nb] && labels[nb] === lbl) {
+          visited[nb] = 1;
+          queue[tail++] = nb;
+        }
+      }
+    }
+  }
+  const extraRatio = Math.max(0, components - k) / Math.max(4, k * 2.5);
+  const fragScore = Math.max(0.55, 1 - extraRatio * 0.45);
+
+  const combined = centersLab ? colorScore * 0.78 + creaseScore * 0.07 + fragScore * 0.15 : creaseScore * 0.55 + fragScore * 0.45;
+  return Math.max(40, Math.min(99, Math.round(combined * 100)));
+}
+
+/**
  * Unlimited N-Color & Multi-Part 3D Auto-Segmentation Engine:
- * - `glb_texture_colors`: Perceptual K-Means++ on real `.glb` texture/vertex RGB (2..12 unlimited colors!) + mesh smoothing
+ * - `glb_texture_colors`: Shadow-tolerant CIE-Lab K-Means++ (or locked filament palette) + Crease-Weighted MRF + Micro-Island cleanup
  * - `smart_parts`: Welded edge adjacency + dihedral crease growing + sliver merge (2..16 parts!)
  * - `relief_emboss`: Raised logos / trims / outlines
  * - `height_zones`: Minimal-swap Z layers
@@ -449,92 +742,134 @@ export function autoSegmentMesh(model: SceneModel, options: AutoSegmentOptions):
   const posAttr = model.geometry.attributes.position;
   const triCount = Math.floor(posAttr.count / 3);
   if (triCount === 0) {
-    return { regions: [], faceSlotMap: {}, plateSummary: [], elapsedMs: 0 };
+    return {
+      regions: [],
+      faceSlotMap: {},
+      plateSummary: [],
+      elapsedMs: 0,
+      removedMicroIslands: 0,
+      estimatedConfidencePct: 0,
+    };
   }
 
   const targetParts = Math.max(2, Math.min(16, options.targetParts));
   const maxColorsPerPlate = Math.max(1, Math.min(4, options.maxColorsPerPlate ?? 4));
+  const shouldCleanIslands = options.cleanMicroIslands !== false;
   const { tris, neighbors, minZ, maxZ, totalArea } = buildTriangleGraph(posAttr);
+  const scaleArea = Math.max(0.01, Math.abs(model.scale[0] * model.scale[1]));
+  const effMinIslandArea = (options.minIslandAreaMm2 ?? 0.6) / scaleArea;
   const heightSpan = Math.max(0.1, maxZ - minZ);
   const rgb = model.triangleColorsRgb;
 
-  // MODE 1: GLB Real Texture / Vertex Color Quantization (2..12 UNLIMITED COLORS!)
+  // MODE 1: CIE-Lab Anti-Shadow GLB/Photo Color Quantization + Crease-Weighted Graph-Cut MRF (2..12 UNLIMITED COLORS!)
   if (options.method === 'glb_texture_colors' && rgb && rgb.length >= triCount * 3) {
-    const k = Math.min(12, targetParts);
-    // Deterministic K-Means++ initialization (weighted perceptual RGB distance)
-    const centers: Array<[number, number, number]> = [];
-    const stride = Math.max(1, Math.floor(triCount / 4000));
-    const sampleIndices: number[] = [];
-    for (let t = 0; t < triCount; t += stride) sampleIndices.push(t);
-
-    // First center = median sample
-    const firstT = sampleIndices[Math.floor(sampleIndices.length / 2)] ?? 0;
-    centers.push([rgb[firstT * 3], rgb[firstT * 3 + 1], rgb[firstT * 3 + 2]]);
-
-    for (let ci = 1; ci < k; ci++) {
-      let farthestIdx = sampleIndices[0];
-      let farthestDist = -1;
-      for (const ti of sampleIndices) {
-        const r = rgb[ti * 3];
-        const g = rgb[ti * 3 + 1];
-        const b = rgb[ti * 3 + 2];
-        let minD = Infinity;
-        for (const c of centers) {
-          const d = colorDist2(r, g, b, c[0], c[1], c[2]);
-          if (d < minD) minD = d;
-        }
-        if (minD > farthestDist) {
-          farthestDist = minD;
-          farthestIdx = ti;
-        }
-      }
-      centers.push([rgb[farthestIdx * 3], rgb[farthestIdx * 3 + 1], rgb[farthestIdx * 3 + 2]]);
+    const triLab = new Float32Array(triCount * 3);
+    for (let t = 0; t < triCount; t++) {
+      const lab = rgbToLab(rgb[t * 3], rgb[t * 3 + 1], rgb[t * 3 + 2]);
+      triLab[t * 3] = lab[0];
+      triLab[t * 3 + 1] = lab[1];
+      triLab[t * 3 + 2] = lab[2];
     }
 
-    // 10 K-Means iterations on sampled triangles for speed + full assignment
-    const sampleLabels = new Int32Array(sampleIndices.length);
-    for (let iter = 0; iter < 10; iter++) {
-      const sumR = new Float64Array(k);
-      const sumG = new Float64Array(k);
-      const sumB = new Float64Array(k);
-      const counts = new Int32Array(k);
-      for (let si = 0; si < sampleIndices.length; si++) {
-        const ti = sampleIndices[si];
-        const r = rgb[ti * 3];
-        const g = rgb[ti * 3 + 1];
-        const b = rgb[ti * 3 + 2];
-        let best = 0;
-        let bestD = Infinity;
-        for (let ci = 0; ci < k; ci++) {
-          const d = colorDist2(r, g, b, centers[ci][0], centers[ci][1], centers[ci][2]);
-          if (d < bestD) {
-            bestD = d;
-            best = ci;
+    const lockedHex =
+      options.lockedPaletteHex && options.lockedPaletteHex.length >= 2
+        ? options.lockedPaletteHex.slice(0, 12)
+        : null;
+
+    let k: number;
+    let centersLab: Array<[number, number, number]>;
+    let centersRgb: Array<[number, number, number]>;
+
+    if (lockedHex) {
+      k = lockedHex.length;
+      centersRgb = lockedHex.map((hx) => hexToRgb(hx));
+      centersLab = centersRgb.map((c) => rgbToLab(c[0], c[1], c[2]));
+    } else {
+      k = Math.min(12, targetParts);
+      // Density-seeded deterministic K-Means++ in shadow-tolerant CIE-Lab space
+      const stride = Math.max(1, Math.floor(triCount / 6000));
+      const sampleIndices: number[] = [];
+      for (let t = 0; t < triCount; t += stride) sampleIndices.push(t);
+
+      // Seed first center from highest-area sample bucket
+      const buckets = new Map<number, { weight: number; repT: number }>();
+      for (const ti of sampleIndices) {
+        const key = ((rgb[ti * 3] >> 4) << 8) | ((rgb[ti * 3 + 1] >> 4) << 4) | (rgb[ti * 3 + 2] >> 4);
+        const existing = buckets.get(key);
+        if (existing) existing.weight += tris[ti].area;
+        else buckets.set(key, { weight: tris[ti].area, repT: ti });
+      }
+      let firstT = sampleIndices[Math.floor(sampleIndices.length / 2)] ?? 0;
+      let maxBucketWeight = -1;
+      for (const bk of buckets.values()) {
+        if (bk.weight > maxBucketWeight) {
+          maxBucketWeight = bk.weight;
+          firstT = bk.repT;
+        }
+      }
+
+      centersLab = [[triLab[firstT * 3], triLab[firstT * 3 + 1], triLab[firstT * 3 + 2]]];
+
+      for (let ci = 1; ci < k; ci++) {
+        let farthestIdx = sampleIndices[0];
+        let farthestScore = -1;
+        for (const ti of sampleIndices) {
+          const curLab: [number, number, number] = [triLab[ti * 3], triLab[ti * 3 + 1], triLab[ti * 3 + 2]];
+          let minD = Infinity;
+          for (const c of centersLab) {
+            const d = labAlbedoDist2(curLab, c, true);
+            if (d < minD) minD = d;
+          }
+          const score = minD * (0.5 + Math.min(2.0, tris[ti].area / Math.max(1e-4, totalArea / triCount)));
+          if (score > farthestScore) {
+            farthestScore = score;
+            farthestIdx = ti;
           }
         }
-        sampleLabels[si] = best;
-        sumR[best] += r;
-        sumG[best] += g;
-        sumB[best] += b;
-        counts[best]++;
+        centersLab.push([triLab[farthestIdx * 3], triLab[farthestIdx * 3 + 1], triLab[farthestIdx * 3 + 2]]);
       }
-      for (let ci = 0; ci < k; ci++) {
-        if (counts[ci] > 0) {
-          centers[ci] = [sumR[ci] / counts[ci], sumG[ci] / counts[ci], sumB[ci] / counts[ci]];
+
+      // 12 area-weighted K-Means iterations in CIE-Lab
+      for (let iter = 0; iter < 12; iter++) {
+        const sumL = new Float64Array(k);
+        const sumA = new Float64Array(k);
+        const sumB = new Float64Array(k);
+        const weights = new Float64Array(k);
+        for (let si = 0; si < sampleIndices.length; si++) {
+          const ti = sampleIndices[si];
+          const curLab: [number, number, number] = [triLab[ti * 3], triLab[ti * 3 + 1], triLab[ti * 3 + 2]];
+          let best = 0;
+          let bestD = Infinity;
+          for (let ci = 0; ci < k; ci++) {
+            const d = labAlbedoDist2(curLab, centersLab[ci], true);
+            if (d < bestD) {
+              bestD = d;
+              best = ci;
+            }
+          }
+          const wt = Math.max(1e-5, tris[ti].area);
+          sumL[best] += curLab[0] * wt;
+          sumA[best] += curLab[1] * wt;
+          sumB[best] += curLab[2] * wt;
+          weights[best] += wt;
+        }
+        for (let ci = 0; ci < k; ci++) {
+          if (weights[ci] > 0) {
+            centersLab[ci] = [sumL[ci] / weights[ci], sumA[ci] / weights[ci], sumB[ci] / weights[ci]];
+          }
         }
       }
+      centersRgb = new Array(k).fill(null).map(() => [128, 128, 128]);
     }
 
-    // Assign every triangle to nearest color cluster
+    // Assign every triangle to nearest cluster in shadow-tolerant CIE-Lab
     let labels = new Int32Array(triCount);
     for (let t = 0; t < triCount; t++) {
-      const r = rgb[t * 3];
-      const g = rgb[t * 3 + 1];
-      const b = rgb[t * 3 + 2];
+      const curLab: [number, number, number] = [triLab[t * 3], triLab[t * 3 + 1], triLab[t * 3 + 2]];
       let best = 0;
       let bestD = Infinity;
       for (let ci = 0; ci < k; ci++) {
-        const d = colorDist2(r, g, b, centers[ci][0], centers[ci][1], centers[ci][2]);
+        const d = labAlbedoDist2(curLab, centersLab[ci], true);
         if (d < bestD) {
           bestD = d;
           best = ci;
@@ -543,31 +878,80 @@ export function autoSegmentMesh(model: SceneModel, options: AutoSegmentOptions):
       labels[t] = best;
     }
 
-    // 2 passes of mesh-adjacency majority smoothing (eliminates jagged UV seam speckles!)
-    for (let pass = 0; pass < 2; pass++) {
-      const next = new Int32Array(labels);
-      const votes = new Int32Array(k);
-      for (let t = 0; t < triCount; t++) {
-        const nbs = neighbors[t];
-        if (nbs.length < 2) continue;
-        votes.fill(0);
-        for (let j = 0; j < nbs.length; j++) votes[labels[nbs[j]]]++;
-        let bestLbl = labels[t];
-        let bestCnt = votes[bestLbl];
-        for (let ci = 0; ci < k; ci++) {
-          if (votes[ci] > bestCnt) {
-            bestCnt = votes[ci];
-            bestLbl = ci;
+    // 4 passes of Crease-Weighted MRF / Graph-Cut refinement (snaps boundaries to 3D creases, preserves sharp color features)
+    if (triCount > 40) {
+      const smoothLambda = 160;
+      const nbWeightSums = new Float32Array(k);
+      for (let pass = 0; pass < 4; pass++) {
+        const next = new Int32Array(labels);
+        for (let t = 0; t < triCount; t++) {
+          const nbs = neighbors[t];
+          if (nbs.length < 2) continue;
+          nbWeightSums.fill(0);
+          let totalW = 0;
+          const tr = tris[t];
+          for (let j = 0; j < nbs.length; j++) {
+            const nb = nbs[j];
+            const tNb = tris[nb];
+            const dot = Math.max(-1, Math.min(1, tr.nx * tNb.nx + tr.ny * tNb.ny + tr.nz * tNb.nz));
+            const theta = Math.acos(dot);
+            const w = Math.exp(-Math.pow(theta / 0.55, 2));
+            nbWeightSums[labels[nb]] += w;
+            totalW += w;
           }
+          if (totalW < 0.1) continue;
+          const curLab: [number, number, number] = [triLab[t * 3], triLab[t * 3 + 1], triLab[t * 3 + 2]];
+          let bestLbl = labels[t];
+          let bestEnergy = Infinity;
+          for (let ci = 0; ci < k; ci++) {
+            if (ci !== labels[t] && nbWeightSums[ci] <= 0) continue;
+            const unary = labAlbedoDist2(curLab, centersLab[ci], true);
+            const pairwise = smoothLambda * (totalW - nbWeightSums[ci]);
+            const energy = unary + pairwise;
+            if (energy < bestEnergy) {
+              bestEnergy = energy;
+              bestLbl = ci;
+            }
+          }
+          next[t] = bestLbl;
         }
-        if (bestCnt >= 2 && bestLbl !== labels[t]) next[t] = bestLbl;
+        labels = next;
       }
-      labels = next;
     }
 
-    // Build regions per color cluster
+    // Automatic micro-island cleanup (merges isolated < 0.6mm² speckles into neighboring filament)
+    let removedMicroIslands = 0;
+    if (shouldCleanIslands) {
+      const cleaned = cleanupRegionMicroIslands(tris, neighbors, labels, k, effMinIslandArea);
+      labels = cleaned.labels;
+      removedMicroIslands = cleaned.removedCount;
+    }
+
+    // Compute representative RGB hex per cluster (locked hex if provided, else area-weighted mean RGB)
     const buckets: number[][] = Array.from({ length: k }, () => []);
     for (let t = 0; t < triCount; t++) buckets[labels[t]].push(t);
+
+    if (!lockedHex) {
+      for (let ci = 0; ci < k; ci++) {
+        const list = buckets[ci];
+        if (list.length === 0) continue;
+        let sr = 0;
+        let sg = 0;
+        let sb = 0;
+        let wt = 0;
+        for (const ti of list) {
+          const w = Math.max(1e-5, tris[ti].area);
+          sr += rgb[ti * 3] * w;
+          sg += rgb[ti * 3 + 1] * w;
+          sb += rgb[ti * 3 + 2] * w;
+          wt += w;
+        }
+        centersRgb[ci] = [sr / wt, sg / wt, sb / wt];
+        centersLab[ci] = rgbToLab(centersRgb[ci][0], centersRgb[ci][1], centersRgb[ci][2]);
+      }
+    }
+
+    const confidence = estimateSegmentationConfidence(tris, neighbors, labels, centersLab, triLab, k);
 
     const rawRegions: SegmentedRegion[] = buckets
       .map((indices, ci) => {
@@ -583,10 +967,10 @@ export function autoSegmentMesh(model: SceneModel, options: AutoSegmentOptions):
         const meanZ = cz / Math.max(1e-6, area);
         const meanNz = nz / Math.max(1e-6, area);
         const areaPct = Number(((area / Math.max(1e-5, totalArea)) * 100).toFixed(1));
-        const hex = rgbToHex(centers[ci][0], centers[ci][1], centers[ci][2]);
+        const hex = lockedHex ? lockedHex[ci] : rgbToHex(centersRgb[ci][0], centersRgb[ci][1], centersRgb[ci][2]);
         return {
           id: ci + 1,
-          label: `Cor GLB ${ci + 1} (${labelRegion(ci, meanZ, minZ, maxZ, meanNz, areaPct)})`,
+          label: `Cor ${ci + 1} (${labelRegion(ci, meanZ, minZ, maxZ, meanNz, areaPct)})`,
           triangleIndices: indices,
           areaPercent: areaPct,
           centerZ: Number((meanZ * model.scale[2]).toFixed(1)),
@@ -605,6 +989,8 @@ export function autoSegmentMesh(model: SceneModel, options: AutoSegmentOptions):
       faceSlotMap: applyRegionsToFaceSlotMap(planned.regions),
       plateSummary: planned.plates,
       elapsedMs: Math.round(performance.now() - t0),
+      removedMicroIslands,
+      estimatedConfidencePct: confidence,
     };
   }
 
@@ -888,12 +1274,20 @@ export function autoSegmentMesh(model: SceneModel, options: AutoSegmentOptions):
     };
   });
 
+  const compactLabels = new Int32Array(triCount);
+  finalAggs.forEach((r, idx) => {
+    for (const ti of r.tris) compactLabels[ti] = idx;
+  });
+  const confidence = estimateSegmentationConfidence(tris, neighbors, compactLabels, null, null, finalAggs.length);
+
   const planned = planMultiColorPlates(rawRegions, maxColorsPerPlate);
   return {
     regions: planned.regions,
     faceSlotMap: applyRegionsToFaceSlotMap(planned.regions),
     plateSummary: planned.plates,
     elapsedMs: Math.round(performance.now() - t0),
+    removedMicroIslands: 0,
+    estimatedConfidencePct: confidence,
   };
 }
 
@@ -1082,33 +1476,30 @@ export function paintSphericalBrush(
   return nextMap;
 }
 
-/**
- * Generates per-triangle Vertex Colors (`Uint8Array`) for ANY colorless STL / OBJ / FBX mesh
- * by projecting a 2D reference image (e.g. character concept art / photo) onto the 3D geometry:
- * 1) Automatically estimates background RGB from 16 evenly spaced border pixels (median RGB).
- * 2) Tightly crops the subject silhouette and projects rotated+scaled centroids along `yawDeg`.
- * 3) Snaps edge triangles to the nearest foreground pixel so background white/gray never leaks onto the mesh!
- * 4) Runs 2 passes of mesh-adjacency RGB smoothing (when triCount <= 120k) for clean printable vertex colors!
- */
-export function projectReferenceImageColors(
-  model: SceneModel,
-  imageData: ImageData,
-  options?: { yawDeg?: number; mirrorFlipX?: boolean; bgTolerance?: number }
-): Uint8Array {
-  const { width, height, data } = imageData;
-  const yawRad = THREE.MathUtils.degToRad(options?.yawDeg ?? 0);
-  const mirrorFlipX = Boolean(options?.mirrorFlipX);
-  const bgTol = options?.bgTolerance ?? 28;
+interface ViewSampler {
+  width: number;
+  height: number;
+  data: Uint8ClampedArray;
+  fgMinX: number;
+  fgMaxX: number;
+  fgMinY: number;
+  fgMaxY: number;
+  fgW: number;
+  fgH: number;
+  isForeground: (px: number, py: number) => boolean;
+  sampleNorm: (normU: number, normV: number) => [number, number, number];
+}
 
-  // 1) Estimate background RGB using median of 16 border points away from rounded corners
+function prepareViewSampler(imageData: ImageData, bgTol = 28): ViewSampler {
+  const { width, height, data } = imageData;
   const borderCoords: Array<[number, number]> = [];
   const mx = Math.max(0, width - 5);
   const my = Math.max(0, height - 5);
   for (const t of [0.2, 0.4, 0.6, 0.8]) {
-    borderCoords.push([Math.round(t * mx), 4]); // top
-    borderCoords.push([Math.round(t * mx), my]); // bottom
-    borderCoords.push([4, Math.round(t * my)]); // left
-    borderCoords.push([mx, Math.round(t * my)]); // right
+    borderCoords.push([Math.round(t * mx), 4]);
+    borderCoords.push([Math.round(t * mx), my]);
+    borderCoords.push([4, Math.round(t * my)]);
+    borderCoords.push([mx, Math.round(t * my)]);
   }
   const rs: number[] = [];
   const gs: number[] = [];
@@ -1128,17 +1519,49 @@ export function projectReferenceImageColors(
   const bgG = median(gs);
   const bgB = median(bs);
 
+  // Detect rounded-corner cutout mask (e.g. pure white [254,254,254] on WhatsApp/iOS cards)
+  const cornerPts: Array<[number, number]> = [
+    [0, 0],
+    [width - 1, 0],
+    [0, height - 1],
+    [width - 1, height - 1],
+  ];
+  const cornerColors: Array<[number, number, number]> = [];
+  for (const [cx, cy] of cornerPts) {
+    const idx = (cy * width + cx) * 4;
+    if (data[idx + 3] >= 25) {
+      const dr = data[idx] - bgR;
+      const dg = data[idx + 1] - bgG;
+      const db = data[idx + 2] - bgB;
+      if (Math.hypot(dr, dg, db) > bgTol) {
+        cornerColors.push([data[idx], data[idx + 1], data[idx + 2]]);
+      }
+    }
+  }
+  const cZoneX = Math.max(8, Math.floor(width * 0.12));
+  const cZoneY = Math.max(8, Math.floor(height * 0.12));
+
   const isForeground = (px: number, py: number): boolean => {
-    const idx = (py * width + px) * 4;
-    const a = data[idx + 3];
-    if (a < 25) return false;
-    const dr = data[idx] - bgR;
-    const dg = data[idx + 1] - bgG;
-    const db = data[idx + 2] - bgB;
-    return Math.hypot(dr, dg, db) > bgTol;
+    const cx = Math.min(width - 1, Math.max(0, px));
+    const cy = Math.min(height - 1, Math.max(0, py));
+    const idx = (cy * width + cx) * 4;
+    if (data[idx + 3] < 25) return false;
+    const r = data[idx];
+    const g = data[idx + 1];
+    const b = data[idx + 2];
+    if (Math.hypot(r - bgR, g - bgG, b - bgB) <= bgTol) return false;
+    if (cornerColors.length > 0) {
+      const inCornerQuad = (cx < cZoneX || cx >= width - cZoneX) && (cy < cZoneY || cy >= height - cZoneY);
+      if (inCornerQuad) {
+        for (const [cr, cg, cb] of cornerColors) {
+          if (Math.hypot(r - cr, g - cg, b - cb) <= 22) return false;
+        }
+      }
+    }
+    return true;
   };
 
-  // 2) Auto-crop tight foreground bounding box (2% margin + row/col density rejects rounded white corners & specks)
+  // 2% outer margin + row/col density rejects rounded white corners & specks
   const marginX = Math.min(Math.floor(width * 0.1), Math.max(2, Math.floor(width * 0.02)));
   const marginY = Math.min(Math.floor(height * 0.1), Math.max(2, Math.floor(height * 0.02)));
   const scanW = Math.max(1, width - marginX * 2);
@@ -1184,64 +1607,14 @@ export function projectReferenceImageColors(
   const fgW = Math.max(1, fgMaxX - fgMinX);
   const fgH = Math.max(1, fgMaxY - fgMinY);
 
-  // 3) Compute projected rotated+scaled model bounds along yaw rotation
-  const posAttr = model.geometry.attributes.position;
-  const triCount = Math.floor(posAttr.count / 3);
-  const cosY = Math.cos(yawRad);
-  const sinY = Math.sin(yawRad);
-  const xform = new THREE.Matrix4().compose(
-    new THREE.Vector3(0, 0, 0),
-    new THREE.Quaternion().setFromEuler(
-      new THREE.Euler(
-        THREE.MathUtils.degToRad(model.rotation[0]),
-        THREE.MathUtils.degToRad(model.rotation[1]),
-        THREE.MathUtils.degToRad(model.rotation[2]),
-        'XYZ'
-      )
-    ),
-    new THREE.Vector3(model.scale[0], model.scale[1], model.scale[2])
-  );
-  const tv0 = new THREE.Vector3();
-  const tv1 = new THREE.Vector3();
-  const tv2 = new THREE.Vector3();
-
-  const projU = new Float32Array(triCount);
-  const projZ = new Float32Array(triCount);
-  let minU = Infinity;
-  let maxU = -Infinity;
-  let minZ = Infinity;
-  let maxZ = -Infinity;
-
-  for (let t = 0; t < triCount; t++) {
-    const i0 = t * 3;
-    tv0.set(posAttr.getX(i0), posAttr.getY(i0), posAttr.getZ(i0)).applyMatrix4(xform);
-    tv1.set(posAttr.getX(i0 + 1), posAttr.getY(i0 + 1), posAttr.getZ(i0 + 1)).applyMatrix4(xform);
-    tv2.set(posAttr.getX(i0 + 2), posAttr.getY(i0 + 2), posAttr.getZ(i0 + 2)).applyMatrix4(xform);
-    const cx = (tv0.x + tv1.x + tv2.x) / 3;
-    const cy = (tv0.y + tv1.y + tv2.y) / 3;
-    const cz = (tv0.z + tv1.z + tv2.z) / 3;
-    const u = cx * cosY - cy * sinY;
-    projU[t] = u;
-    projZ[t] = cz;
-    if (u < minU) minU = u;
-    if (u > maxU) maxU = u;
-    if (cz < minZ) minZ = cz;
-    if (cz > maxZ) maxZ = cz;
-  }
-
-  const spanU = Math.max(0.1, maxU - minU);
-  const spanZ = Math.max(0.1, maxZ - minZ);
-  let rgbOut = new Uint8Array(triCount * 3);
-
-  const sampleForegroundRgb = (px: number, py: number): [number, number, number] => {
-    const cx = Math.min(width - 1, Math.max(0, px));
-    const cy = Math.min(height - 1, Math.max(0, py));
+  const sampleNorm = (normU: number, normV: number): [number, number, number] => {
+    const cx = Math.min(width - 1, Math.max(0, Math.round(fgMinX + Math.max(0, Math.min(1, normU)) * fgW)));
+    const cy = Math.min(height - 1, Math.max(0, Math.round(fgMinY + Math.max(0, Math.min(1, normV)) * fgH)));
     if (isForeground(cx, cy)) {
       const idx = (cy * width + cx) * 4;
       return [data[idx], data[idx + 1], data[idx + 2]];
     }
-    // Spiral search for nearest foreground pixel so silhouette borders never pick up background white/gray
-    for (let rad = 2; rad <= 36; rad += 3) {
+    for (let rad = 2; rad <= 42; rad += 3) {
       for (let a = 0; a < 8; a++) {
         const ang = (a / 8) * Math.PI * 2;
         const nx = Math.min(width - 1, Math.max(0, Math.round(cx + Math.cos(ang) * rad)));
@@ -1256,21 +1629,342 @@ export function projectReferenceImageColors(
     return [data[idx], data[idx + 1], data[idx + 2]];
   };
 
-  for (let t = 0; t < triCount; t++) {
-    let normU = (projU[t] - minU) / spanU;
-    if (mirrorFlipX) normU = 1 - normU;
-    const normV = 1 - (projZ[t] - minZ) / spanZ; // Top of model = top of image!
-    const px = Math.round(fgMinX + normU * fgW);
-    const py = Math.round(fgMinY + normV * fgH);
-    const [r, g, b] = sampleForegroundRgb(px, py);
-    rgbOut[t * 3] = r;
-    rgbOut[t * 3 + 1] = g;
-    rgbOut[t * 3 + 2] = b;
+  return { width, height, data, fgMinX, fgMaxX, fgMinY, fgMaxY, fgW, fgH, isForeground, sampleNorm };
+}
+
+/**
+ * Extracts dominant distinct filament hex colors from a reference photo's foreground subject
+ * using shadow-tolerant CIE-Lab deduplication (corner-safe background removal).
+ */
+export function extractPhotoPalette(imageData: ImageData, maxColors = 8, bgTolerance = 28): string[] {
+  const s = prepareViewSampler(imageData, bgTolerance);
+  const step = Math.max(1, Math.floor(Math.max(s.fgW, s.fgH) / 96));
+  const buckets = new Map<number, { count: number; sumR: number; sumG: number; sumB: number }>();
+  let totalFg = 0;
+  for (let y = s.fgMinY; y <= s.fgMaxY; y += step) {
+    for (let x = s.fgMinX; x <= s.fgMaxX; x += step) {
+      if (!s.isForeground(x, y)) continue;
+      const idx = (y * s.width + x) * 4;
+      const r = s.data[idx];
+      const g = s.data[idx + 1];
+      const b = s.data[idx + 2];
+      const key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+      const bk = buckets.get(key);
+      if (bk) {
+        bk.count++;
+        bk.sumR += r;
+        bk.sumG += g;
+        bk.sumB += b;
+      } else {
+        buckets.set(key, { count: 1, sumR: r, sumG: g, sumB: b });
+      }
+      totalFg++;
+    }
+  }
+  const minCount = Math.max(2, Math.floor(totalFg * 0.008));
+  const all = Array.from(buckets.values());
+  const filtered = all.filter((b) => b.count >= minCount);
+  const sorted = (filtered.length > 0 ? filtered : all).sort((a, b) => b.count - a.count);
+  const picked: Array<{ rgb: [number, number, number]; lab: [number, number, number] }> = [];
+  for (const bk of sorted) {
+    if (picked.length >= maxColors) break;
+    const avgR = bk.sumR / bk.count;
+    const avgG = bk.sumG / bk.count;
+    const avgB = bk.sumB / bk.count;
+    const lab = rgbToLab(avgR, avgG, avgB);
+    if (picked.every((p) => labAlbedoDist2(lab, p.lab, true) >= 340)) {
+      picked.push({ rgb: [avgR, avgG, avgB], lab });
+    }
+  }
+  return picked.map((p) => rgbToHex(p.rgb[0], p.rgb[1], p.rgb[2]));
+}
+
+/**
+ * Generates per-triangle Vertex Colors (`Uint8Array`) for ANY colorless STL / OBJ / FBX mesh
+ * by projecting 1 to 4 reference views (Front + optional Back/Left/Right) with:
+ * 1) Corner-safe studio background removal & tight silhouette crop.
+ * 2) Normal + 64×64 Z-buffer occlusion per view (prevents eyes/mouth from bleeding onto back faces!).
+ * 3) Geodesic surface BFS back-fill from silhouette edges when only partial views are provided.
+ * 4) Edge-preserving CIE-Lab adjacency smoothing for high-poly meshes (> 500 tris).
+ */
+export function projectReferenceImageColors(
+  model: SceneModel,
+  imageData: ImageData,
+  options?: {
+    yawDeg?: number;
+    mirrorFlipX?: boolean;
+    bgTolerance?: number;
+    multiViews?: {
+      back?: ImageData | null;
+      left?: ImageData | null;
+      right?: ImageData | null;
+    };
+    snapToCreases?: boolean;
+  }
+): Uint8Array {
+  const yawRad = THREE.MathUtils.degToRad(options?.yawDeg ?? 0);
+  const mirrorFlipX = Boolean(options?.mirrorFlipX);
+  const bgTol = options?.bgTolerance ?? 28;
+  const cosY = Math.cos(yawRad);
+  const sinY = Math.sin(yawRad);
+
+  const views: Array<{
+    name: 'front' | 'back' | 'left' | 'right';
+    sampler: ViewSampler;
+    camDir: [number, number, number];
+    projectU: (cx: number, cy: number) => number;
+    projectDepth: (cx: number, cy: number) => number;
+  }> = [
+    {
+      name: 'front',
+      sampler: prepareViewSampler(imageData, bgTol),
+      camDir: [sinY, -cosY, 0],
+      projectU: (cx, cy) => cx * cosY - cy * sinY,
+      projectDepth: (cx, cy) => -(cx * sinY + cy * cosY),
+    },
+  ];
+  if (options?.multiViews?.back) {
+    views.push({
+      name: 'back',
+      sampler: prepareViewSampler(options.multiViews.back, bgTol),
+      camDir: [-sinY, cosY, 0],
+      projectU: (cx, cy) => -(cx * cosY - cy * sinY),
+      projectDepth: (cx, cy) => cx * sinY + cy * cosY,
+    });
+  }
+  if (options?.multiViews?.right) {
+    views.push({
+      name: 'right',
+      sampler: prepareViewSampler(options.multiViews.right, bgTol),
+      camDir: [cosY, sinY, 0],
+      projectU: (cx, cy) => cx * sinY + cy * cosY,
+      projectDepth: (cx, cy) => cx * cosY - cy * sinY,
+    });
+  }
+  if (options?.multiViews?.left) {
+    views.push({
+      name: 'left',
+      sampler: prepareViewSampler(options.multiViews.left, bgTol),
+      camDir: [-cosY, -sinY, 0],
+      projectU: (cx, cy) => -(cx * sinY + cy * cosY),
+      projectDepth: (cx, cy) => -(cx * cosY - cy * sinY),
+    });
   }
 
-  // 4) 2 passes of edge-preserving adjacency RGB smoothing (high-poly meshes only so low-poly stays crisp)
+  const posAttr = model.geometry.attributes.position;
+  const triCount = Math.floor(posAttr.count / 3);
+  if (triCount === 0) return new Uint8Array(0);
+
+  const xform = new THREE.Matrix4().compose(
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(model.rotation[0]),
+        THREE.MathUtils.degToRad(model.rotation[1]),
+        THREE.MathUtils.degToRad(model.rotation[2]),
+        'XYZ'
+      )
+    ),
+    new THREE.Vector3(model.scale[0], model.scale[1], model.scale[2])
+  );
+  const { neighbors } = buildTriangleGraph(posAttr);
+  const tv0 = new THREE.Vector3();
+  const tv1 = new THREE.Vector3();
+  const tv2 = new THREE.Vector3();
+  const e1 = new THREE.Vector3();
+  const e2 = new THREE.Vector3();
+  const nrm = new THREE.Vector3();
+
+  const centX = new Float32Array(triCount);
+  const centY = new Float32Array(triCount);
+  const centZ = new Float32Array(triCount);
+  const normX = new Float32Array(triCount);
+  const normY = new Float32Array(triCount);
+  const normZ = new Float32Array(triCount);
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = t * 3;
+    tv0.set(posAttr.getX(i0), posAttr.getY(i0), posAttr.getZ(i0)).applyMatrix4(xform);
+    tv1.set(posAttr.getX(i0 + 1), posAttr.getY(i0 + 1), posAttr.getZ(i0 + 1)).applyMatrix4(xform);
+    tv2.set(posAttr.getX(i0 + 2), posAttr.getY(i0 + 2), posAttr.getZ(i0 + 2)).applyMatrix4(xform);
+    const cz = (tv0.z + tv1.z + tv2.z) / 3;
+    centX[t] = (tv0.x + tv1.x + tv2.x) / 3;
+    centY[t] = (tv0.y + tv1.y + tv2.y) / 3;
+    centZ[t] = cz;
+    if (cz < minZ) minZ = cz;
+    if (cz > maxZ) maxZ = cz;
+    e1.subVectors(tv1, tv0);
+    e2.subVectors(tv2, tv0);
+    nrm.crossVectors(e1, e2).normalize();
+    normX[t] = nrm.x;
+    normY[t] = nrm.y;
+    normZ[t] = nrm.z;
+  }
+  const spanZ = Math.max(0.1, maxZ - minZ);
+
+  // Per-triangle best visible view score & sampled color
+  const bestScore = new Float32Array(triCount).fill(-1);
+  const hasColor = new Uint8Array(triCount);
+  let rgbOut = new Uint8Array(triCount * 3);
+
+  const zBufSize = 64;
+  const zBuf = new Float32Array(zBufSize * zBufSize);
+  const projU = new Float32Array(triCount);
+  const projD = new Float32Array(triCount);
+  const viewDots = new Float32Array(triCount);
+
+  for (const vw of views) {
+    let minU = Infinity;
+    let maxU = -Infinity;
+    let minD = Infinity;
+    let maxD = -Infinity;
+    zBuf.fill(-Infinity);
+
+    for (let t = 0; t < triCount; t++) {
+      const u = vw.projectU(centX[t], centY[t]);
+      const d = vw.projectDepth(centX[t], centY[t]);
+      projU[t] = u;
+      projD[t] = d;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (d < minD) minD = d;
+      if (d > maxD) maxD = d;
+      viewDots[t] = normX[t] * vw.camDir[0] + normY[t] * vw.camDir[1] + normZ[t] * vw.camDir[2];
+    }
+
+    const spanU = Math.max(0.1, maxU - minU);
+    const spanD = Math.max(0.1, maxD - minD);
+    const depthTol = Math.max(4.0, spanD * 0.2);
+
+    // Build 64×64 Z-buffer for camera-facing triangles
+    for (let t = 0; t < triCount; t++) {
+      if (viewDots[t] <= 0.05) continue;
+      let nu = (projU[t] - minU) / spanU;
+      if (mirrorFlipX && vw.name === 'front') nu = 1 - nu;
+      const nv = 1 - (centZ[t] - minZ) / spanZ;
+      const gx = Math.min(zBufSize - 1, Math.max(0, Math.floor(nu * (zBufSize - 1))));
+      const gy = Math.min(zBufSize - 1, Math.max(0, Math.floor(nv * (zBufSize - 1))));
+      const cell = gy * zBufSize + gx;
+      if (projD[t] > zBuf[cell]) zBuf[cell] = projD[t];
+    }
+
+    // Assign triangles visible to this view (unoccluded & facing camera)
+    for (let t = 0; t < triCount; t++) {
+      const dot = viewDots[t];
+      if (dot <= 0.08) continue;
+      let nu = (projU[t] - minU) / spanU;
+      if (mirrorFlipX && vw.name === 'front') nu = 1 - nu;
+      const nv = 1 - (centZ[t] - minZ) / spanZ;
+      const gx = Math.min(zBufSize - 1, Math.max(0, Math.floor(nu * (zBufSize - 1))));
+      const gy = Math.min(zBufSize - 1, Math.max(0, Math.floor(nv * (zBufSize - 1))));
+      const maxCellD = zBuf[gy * zBufSize + gx];
+      if (maxCellD > -Infinity && projD[t] < maxCellD - depthTol) continue;
+
+      if (dot > bestScore[t]) {
+        bestScore[t] = dot;
+        const [r, g, b] = vw.sampler.sampleNorm(nu, nv);
+        rgbOut[t * 3] = r;
+        rgbOut[t * 3 + 1] = g;
+        rgbOut[t * 3 + 2] = b;
+        hasColor[t] = 1;
+      }
+    }
+  }
+
+  // Geodesic silhouette BFS back-fill: propagate colors from outer rim / grazing visible faces first
+  // so hair/hoodie/shorts wrap around the back cleanly instead of leaking eyes/mouth from center!
+  const visibleCount = hasColor.reduce((acc, v) => acc + v, 0);
+  if (visibleCount > 0 && visibleCount < triCount) {
+    const queue = new Int32Array(triCount);
+    let head = 0;
+    let tail = 0;
+    // Prefer silhouette/side visible faces adjacent to occluded faces as initial seeds
+    const seeded = new Uint8Array(triCount);
+    const boundarySeeds: number[] = [];
+    for (let t = 0; t < triCount; t++) {
+      if (!hasColor[t]) continue;
+      const nbs = neighbors[t];
+      let touchesHidden = false;
+      for (let j = 0; j < nbs.length; j++) {
+        if (!hasColor[nbs[j]]) {
+          touchesHidden = true;
+          break;
+        }
+      }
+      if (touchesHidden) boundarySeeds.push(t);
+    }
+    boundarySeeds.sort((a, b) => bestScore[a] - bestScore[b]);
+    for (const s of boundarySeeds) {
+      queue[tail++] = s;
+      seeded[s] = 1;
+    }
+
+    while (head < tail) {
+      const cur = queue[head++];
+      const cr = rgbOut[cur * 3];
+      const cg = rgbOut[cur * 3 + 1];
+      const cb = rgbOut[cur * 3 + 2];
+      const nbs = neighbors[cur];
+      for (let j = 0; j < nbs.length; j++) {
+        const nb = nbs[j];
+        if (!hasColor[nb]) {
+          rgbOut[nb * 3] = cr;
+          rgbOut[nb * 3 + 1] = cg;
+          rgbOut[nb * 3 + 2] = cb;
+          hasColor[nb] = 1;
+          queue[tail++] = nb;
+        }
+      }
+    }
+
+    // Fallback for any disconnected islands completely hidden from all views (e.g. undersides / floating parts)
+    const remaining: number[] = [];
+    const visIndices: number[] = [];
+    for (let t = 0; t < triCount; t++) {
+      if (hasColor[t]) visIndices.push(t);
+      else remaining.push(t);
+    }
+    if (remaining.length > 0 && visIndices.length > 0) {
+      const stride = Math.max(1, Math.floor(visIndices.length / 600));
+      for (const t of remaining) {
+        let bestIdx = visIndices[0];
+        let bestDist = Infinity;
+        for (let i = 0; i < visIndices.length; i += stride) {
+          const vi = visIndices[i];
+          const dx = centX[t] - centX[vi];
+          const dy = centY[t] - centY[vi];
+          const dz = (centZ[t] - centZ[vi]) * 2.5;
+          // Prefer silhouette/outer visible faces (lower bestScore) when filling back/underside
+          const pen = bestScore[vi] > 0.7 ? 1.45 : 1.0;
+          const d = (dx * dx + dy * dy + dz * dz) * pen;
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = vi;
+          }
+        }
+        rgbOut[t * 3] = rgbOut[bestIdx * 3];
+        rgbOut[t * 3 + 1] = rgbOut[bestIdx * 3 + 1];
+        rgbOut[t * 3 + 2] = rgbOut[bestIdx * 3 + 2];
+        hasColor[t] = 1;
+      }
+    }
+  } else if (visibleCount === 0) {
+    // Degenerate fallback: sample front view directly
+    const front = views[0].sampler;
+    for (let t = 0; t < triCount; t++) {
+      const nv = 1 - (centZ[t] - minZ) / spanZ;
+      const [r, g, b] = front.sampleNorm(0.5, nv);
+      rgbOut[t * 3] = r;
+      rgbOut[t * 3 + 1] = g;
+      rgbOut[t * 3 + 2] = b;
+    }
+  }
+
+  // Edge-preserving CIE-Lab adjacency smoothing (high-poly meshes only so low-poly stays crisp)
   if (triCount > 500 && triCount <= 120000) {
-    const { neighbors } = buildTriangleGraph(posAttr);
+    const snapCreases = options?.snapToCreases !== false;
     for (let pass = 0; pass < 2; pass++) {
       const next = new Uint8Array(rgbOut.length);
       for (let t = 0; t < triCount; t++) {
@@ -1285,22 +1979,28 @@ export function projectReferenceImageColors(
           next[off + 2] = b0;
           continue;
         }
+        const lab0 = rgbToLab(r0, g0, b0);
         let sr = r0 * 2;
         let sg = g0 * 2;
         let sb = b0 * 2;
         let wt = 2;
         for (let j = 0; j < nbs.length; j++) {
-          const no = nbs[j] * 3;
+          const nb = nbs[j];
+          if (snapCreases) {
+            const dot = Math.max(
+              -1,
+              Math.min(1, normX[t] * normX[nb] + normY[t] * normY[nb] + normZ[t] * normZ[nb])
+            );
+            if (Math.acos(dot) > 0.6) continue;
+          }
+          const no = nb * 3;
           const nr = rgbOut[no];
           const ng = rgbOut[no + 1];
-          const nb = rgbOut[no + 2];
-          const dr = r0 - nr;
-          const dg = g0 - ng;
-          const db = b0 - nb;
-          if (dr * dr + dg * dg + db * db <= 5625) {
+          const nbC = rgbOut[no + 2];
+          if (labAlbedoDist2(lab0, rgbToLab(nr, ng, nbC), true) <= 420) {
             sr += nr;
             sg += ng;
-            sb += nb;
+            sb += nbC;
             wt += 1;
           }
         }
@@ -1313,6 +2013,63 @@ export function projectReferenceImageColors(
   }
 
   return rgbOut;
+}
+
+/**
+ * Smart Crease Fill 3D Brush: flood-fills from `startFaceIndex` across connected triangles,
+ * automatically stopping at sharp 3D creases (`> maxCreaseAngleDeg`) AND strong CIE-Lab color boundaries.
+ */
+export function paintSmartCreaseFill(
+  model: SceneModel,
+  startFaceIndex: number,
+  slotIndex: 0 | 1 | 2 | 3,
+  options?: { maxCreaseAngleDeg?: number; respectColors?: boolean }
+): Record<number, 0 | 1 | 2 | 3> {
+  const posAttr = model.geometry.attributes.position;
+  const triCount = Math.floor(posAttr.count / 3);
+  const nextMap: Record<number, 0 | 1 | 2 | 3> = { ...(model.faceSlotMap ?? {}) };
+  if (triCount === 0 || startFaceIndex < 0 || startFaceIndex >= triCount) return nextMap;
+
+  const maxAngleRad = THREE.MathUtils.degToRad(Math.max(5, Math.min(80, options?.maxCreaseAngleDeg ?? 28)));
+  const cosThresh = Math.cos(maxAngleRad);
+  const respectColors = options?.respectColors !== false;
+  const rgb = model.triangleColorsRgb && model.triangleColorsRgb.length >= triCount * 3 ? model.triangleColorsRgb : null;
+  const seedLab = rgb
+    ? rgbToLab(rgb[startFaceIndex * 3], rgb[startFaceIndex * 3 + 1], rgb[startFaceIndex * 3 + 2])
+    : null;
+
+  const { tris, neighbors } = buildTriangleGraph(posAttr);
+  const visited = new Uint8Array(triCount);
+  const queue = new Int32Array(triCount);
+  let head = 0;
+  let tail = 0;
+  queue[tail++] = startFaceIndex;
+  visited[startFaceIndex] = 1;
+  nextMap[startFaceIndex] = slotIndex;
+
+  while (head < tail) {
+    const cur = queue[head++];
+    const tr = tris[cur];
+    const nbs = neighbors[cur];
+    const curLab = rgb ? rgbToLab(rgb[cur * 3], rgb[cur * 3 + 1], rgb[cur * 3 + 2]) : null;
+    for (let j = 0; j < nbs.length; j++) {
+      const nb = nbs[j];
+      if (visited[nb]) continue;
+      const tNb = tris[nb];
+      const dot = tr.nx * tNb.nx + tr.ny * tNb.ny + tr.nz * tNb.nz;
+      if (dot < cosThresh) continue;
+      if (respectColors && rgb && curLab && seedLab) {
+        const nbLab = rgbToLab(rgb[nb * 3], rgb[nb * 3 + 1], rgb[nb * 3 + 2]);
+        if (labAlbedoDist2(curLab, nbLab, true) > 520 || labAlbedoDist2(seedLab, nbLab, true) > 900) {
+          continue;
+        }
+      }
+      visited[nb] = 1;
+      nextMap[nb] = slotIndex;
+      queue[tail++] = nb;
+    }
+  }
+  return nextMap;
 }
 
 /**

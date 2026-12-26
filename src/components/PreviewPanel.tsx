@@ -11,13 +11,18 @@ import {
   Repeat,
   Scale,
   Send,
+  ShieldCheck,
+  Wrench,
 } from 'lucide-react';
 import { useState } from 'react';
+import type { PrintabilityReport, PrintGuardFixId } from '../engine/printabilityGuard';
 import type { IfsSlot, SliceResult } from '../types/slicer';
 
 interface PreviewPanelProps {
   sliceResult: SliceResult | null;
   slots: IfsSlot[];
+  printGuardReport: PrintabilityReport;
+  onApplyGuardFix: (fixId: PrintGuardFixId) => void;
   onExport3mf: () => void;
   onExportGcode: () => void;
   onExportOrcaProfile: () => void;
@@ -37,6 +42,8 @@ function formatDuration(sec: number): string {
 export function PreviewPanel({
   sliceResult,
   slots,
+  printGuardReport,
+  onApplyGuardFix,
   onExport3mf,
   onExportGcode,
   onExportOrcaProfile,
@@ -128,6 +135,79 @@ export function PreviewPanel({
 
       {/* Scrollable Breakdown */}
       <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+        {/* Guardiao AD5X (>= 96% Printability Pre-Flight) */}
+        <div
+          className={`rounded-lg p-3 border space-y-2 text-[11px] ${
+            printGuardReport.ready
+              ? 'bg-[#00b36b]/10 border-[#00b36b]/40'
+              : printGuardReport.scorePct >= 82
+                ? 'bg-[#f59e0b]/10 border-[#f59e0b]/45'
+                : 'bg-[#ef4444]/10 border-[#ef4444]/45'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 font-semibold text-white">
+              <ShieldCheck
+                className={`w-4 h-4 shrink-0 ${
+                  printGuardReport.ready ? 'text-[#34d399]' : printGuardReport.scorePct >= 82 ? 'text-[#fbbf24]' : 'text-[#f87171]'
+                }`}
+              />
+              <span>Guardião AD5X (Meta ≥ 96%)</span>
+            </span>
+            <span
+              className={`px-1.5 py-0.5 rounded font-mono-num font-bold text-[10px] ${
+                printGuardReport.ready
+                  ? 'bg-[#00b36b]/25 text-[#34d399]'
+                  : printGuardReport.scorePct >= 82
+                    ? 'bg-[#f59e0b]/25 text-[#fbbf24]'
+                    : 'bg-[#ef4444]/25 text-[#f87171]'
+              }`}
+            >
+              {printGuardReport.scorePct}%
+            </span>
+          </div>
+          <div className="h-1.5 bg-[#121418] rounded-full overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all ${
+                printGuardReport.ready ? 'bg-[#00c978]' : printGuardReport.scorePct >= 82 ? 'bg-[#f59e0b]' : 'bg-[#ef4444]'
+              }`}
+              style={{ width: `${printGuardReport.scorePct}%` }}
+            />
+          </div>
+          {printGuardReport.ready ? (
+            <div className="text-[10px] text-[#34d399]">
+              ✓ Pronta para envio seguro na AD5X (contato, suportes, purga e 1ª camada aprovados).
+            </div>
+          ) : (
+            <div className="space-y-1.5 pt-0.5">
+              {printGuardReport.checks
+                .filter((c) => c.status !== 'pass')
+                .map((c) => (
+                  <div
+                    key={c.id}
+                    className="p-2 rounded bg-[#14171d]/80 border border-[#2f3644] flex flex-col gap-1.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white text-[10px] leading-tight">
+                        {c.title} <span className="text-[#fca5a5] font-mono-num">(-{c.penaltyPct}%)</span>
+                      </div>
+                      <div className="text-[10px] text-[#9aa3b2] mt-0.5 leading-snug">{c.detail}</div>
+                    </div>
+                    {c.fixId && c.fixLabel && (
+                      <button
+                        onClick={() => onApplyGuardFix(c.fixId!)}
+                        className="self-start px-2.5 py-1 rounded bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] font-bold text-[10px] shrink-0 flex items-center gap-1 cursor-pointer"
+                      >
+                        <Wrench className="w-2.5 h-2.5" />
+                        <span>{c.fixLabel}</span>
+                      </button>
+                    )}
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+
         {/* Waste Breakdown */}
         <div className="bg-[#22262e] border border-[#303542] rounded-lg p-3 space-y-2 text-[11px]">
           <div className="flex items-center justify-between font-semibold text-white">

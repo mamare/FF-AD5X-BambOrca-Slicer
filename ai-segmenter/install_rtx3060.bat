@@ -37,6 +37,13 @@ if /I "%INSTALL_P3SAM%"=="S" (
 )
 
 echo.
+echo [5/5] Deseja tambem instalar Meta SAM2 (Segmentacao Multi-Vista 85-95%% na RTX 3060 12GB)?
+set /p INSTALL_SAM2="Digite S para instalar SAM2 ou N para continuar [S/N]: "
+if /I "%INSTALL_SAM2%"=="S" (
+  pip install git+https://github.com/facebookresearch/sam2.git
+)
+
+echo.
 echo ============================================================================
 echo  PRONTO! Iniciando o Worker na sua RTX 3060 em http://127.0.0.1:8765
 echo  Deixe esta janela aberta e clique em "Segmentar IA" no BambOrca!

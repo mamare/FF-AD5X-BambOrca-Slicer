@@ -25,7 +25,8 @@ import {
 import { buildAD5XGcode3mf, triggerDesktopOrBrowserDownload } from './engine/export3mf';
 import { parseOrcaGcodeToSliceResult } from './engine/gcodeParser';
 import { createCalibrationModel, createSampleModel, loadModelFromBuffer } from './engine/meshLoader';
-import { analyzeModelColors, autoSegmentMesh } from './engine/meshSegmenter';
+import { analyzeModelColors, autoSegmentMesh, cleanupModelMicroIslands } from './engine/meshSegmenter';
+import { evaluatePrintabilityGuard, type PrintGuardFixId } from './engine/printabilityGuard';
 import { slicePlate } from './engine/slicerEngine';
 import { autoArrangeModels, cutModelAtHeight, exportModelsToBinarySTL } from './engine/stlExporter';
 import { exportModelsToMulticolor3MF, plateHasMulticolorPainting } from './engine/threeMfExporter';
@@ -175,6 +176,7 @@ export default function App() {
 
   const [sliceResult, setSliceResult] = useState<SliceResult | null>(null);
   const [isSlicing, setIsSlicing] = useState(false);
+  const [pendingGuardReslice, setPendingGuardReslice] = useState(false);
   const [exportBusy, setExportBusy] = useState(false);
   const [previewLayer, setPreviewLayer] = useState(1);
   const [previewColorMode, setPreviewColorMode] = useState<PreviewColorMode>('filament');
@@ -1471,6 +1473,98 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
     ]
   );
 
+  const printGuardReport = useMemo(
+    () =>
+      evaluatePrintabilityGuard({
+        models,
+        process,
+        slots,
+        flush,
+        sliceResult,
+        nozzleSize,
+        telemetry,
+        isOnline: telemetry.online && !connection.simulationMode,
+      }),
+    [models, process, slots, flush, sliceResult, nozzleSize, telemetry, connection.simulationMode]
+  );
+
+  const handleApplyGuardFix = useCallback(
+    (fixId: PrintGuardFixId) => {
+      switch (fixId) {
+        case 'drop_to_bed':
+          setModels((prev) =>
+            prev.map((m) => (m.visible ? { ...m, position: [m.position[0], m.position[1], 0] } : m))
+          );
+          showToast('Peças apoiadas em Z=0 na mesa PEI! Clique em "Fatiar Mesa" para atualizar o G-code.');
+          break;
+        case 'enable_brim':
+          setProcess((p) => ({ ...p, brimType: 'outer_only', brimWidth: Math.max(6, p.brimWidth) }));
+          showToast('Brim externo 6 mm ativado para máxima adesão na PEI!');
+          break;
+        case 'enable_tree_support':
+          setProcess((p) => ({
+            ...p,
+            enableSupport: true,
+            supportType: 'tree',
+            supportStyle: 'tree_organic',
+            supportOnBuildPlateOnly: true,
+          }));
+          showToast('Suporte Árvore Orgânico ativado (apenas na mesa PEI)!');
+          break;
+        case 'auto_arrange':
+          setModels((prev) => autoArrangeModels(prev));
+          showToast('Peças reorganizadas dentro do volume 220×220×220 mm da AD5X!');
+          break;
+        case 'enable_prime_tower':
+          setFlush((f) => ({ ...f, enablePrimeTower: true, primeTowerWidth: Math.max(30, f.primeTowerWidth) }));
+          showToast('Torre de Prime ativada para estabilizar pressão pós-troca IFS!');
+          break;
+        case 'auto_calc_flush':
+          setFlush((f) => ({
+            ...f,
+            matrix: computeAutoFlushMatrix(slots, firmwareMode),
+            multiplier: Math.max(1.0, f.multiplier),
+          }));
+          showToast('Matriz de purga recalculada com volumes seguros (sem mancha escuro→claro)!');
+          break;
+        case 'safe_first_layer':
+          setProcess((p) => ({
+            ...p,
+            firstLayerSpeed: Math.min(55, p.firstLayerSpeed),
+            firstLayerHeight: Math.max(Number((nozzleSize * 0.5).toFixed(2)), p.firstLayerHeight),
+          }));
+          showToast('1ª camada ajustada para máxima aderência na PEI (≤ 55 mm/s)!');
+          break;
+        case 'clean_micro_islands': {
+          let totalRemoved = 0;
+          setModels((prev) =>
+            prev.map((m) => {
+              if (!m.visible || !m.faceSlotMap) return m;
+              const cleaned = cleanupModelMicroIslands(m, 0.6);
+              totalRemoved += cleaned.removedCount;
+              return {
+                ...m,
+                faceSlotMap: cleaned.faceSlotMap,
+                segmentedRegions: cleaned.segmentedRegions,
+              };
+            })
+          );
+          showToast(`${totalRemoved} micro-ilha(s) < 0.6 mm² removida(s)!`);
+          break;
+        }
+      }
+      if (activeTab === 'preview') setPendingGuardReslice(true);
+    },
+    [slots, firmwareMode, nozzleSize, activeTab, showToast]
+  );
+
+  useEffect(() => {
+    if (pendingGuardReslice) {
+      setPendingGuardReslice(false);
+      void runSlice();
+    }
+  }, [pendingGuardReslice, runSlice]);
+
   // Open-Source Agent chat handler
   const handleSendAgentPrompt = useCallback(
     async (text: string) => {
@@ -1701,6 +1795,8 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
             <PreviewPanel
               sliceResult={sliceResult}
               slots={slots}
+              printGuardReport={printGuardReport}
+              onApplyGuardFix={handleApplyGuardFix}
               onExport3mf={handleExport3mf}
               onExportGcode={handleExportGcode}
               onExportOrcaProfile={handleExportOrcaProfile}

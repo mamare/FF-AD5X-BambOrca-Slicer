@@ -157,10 +157,13 @@ export interface ElectronBridgeAPI {
     numParts: number;
     numIfsColors: number;
     backend: string;
+    paletteHex?: string[];
   }) => Promise<{
     ok: boolean;
     backendUsed?: string;
     elapsedMs?: number;
+    removedMicroIslands?: number;
+    estimatedConfidencePct?: number;
     regions?: unknown[];
     faceSlotMap?: Record<number, 0 | 1 | 2 | 3>;
     error?: string;

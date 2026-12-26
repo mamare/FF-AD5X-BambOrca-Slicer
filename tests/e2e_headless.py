@@ -530,7 +530,7 @@ def main() -> int:
             wait_for_canvas_frame(page, 400)
             page.locator("#btn-auto-segment").click()
             wait_for_canvas_frame(page, 250)
-            page.locator('input[type="file"][accept*="image/"]').set_input_files(str(REF_PHOTO_PATH))
+            page.locator('input[type="file"][accept*="image/png"]').set_input_files(str(REF_PHOTO_PATH))
             page.wait_for_selector("text=Aplicar foto e analisar", timeout=10000)
             page.get_by_role("button", name="Aplicar foto e analisar").click()
             wait_for_canvas_frame(page, 500)
