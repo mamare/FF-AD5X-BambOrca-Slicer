@@ -691,5 +691,16 @@ describe('Segmentation (>= 80%) & AD5X Printability Guard (>= 96%) Benchmarks', 
       // Reject any `if ... (` multi-line block opening that can break cmd.exe parsing on nested ')'
       expect(/^\s*if\b.*\(\s*$/im.test(content)).toBe(false);
     }
+
+    const builderYml = fs.readFileSync(path.resolve(process.cwd(), 'electron-builder.yml'), 'utf8');
+    expect(builderYml).toContain('menuCategory: FF-AD5X BambOrca');
+    expect(builderYml).toContain('createDesktopShortcut: always');
+    expect(builderYml).toContain('include: build/installer.nsh');
+
+    const nsh = fs.readFileSync(path.resolve(process.cwd(), 'build/installer.nsh'), 'utf8');
+    expect(nsh).toContain('customInstall');
+    expect(nsh).toContain('customUnInstall');
+    expect(nsh).toContain('$DESKTOP');
+    expect(nsh).toContain('CreateDirectory');
   });
 });

@@ -30,10 +30,15 @@ win:
 nsis:
   artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
   oneClick: false
+  perMachine: false
+  allowElevation: true
   allowToChangeInstallationDirectory: true
-  createDesktopShortcut: true
+  createDesktopShortcut: always
   createStartMenuShortcut: true
+  menuCategory: FF-AD5X BambOrca
   shortcutName: FF-AD5X BambOrca Slicer
+  runAfterFinish: true
+  include: build/installer.nsh
 portable:
   artifactName: "${productName}-Portable-${version}-${arch}.${ext}"
 linux:
