@@ -1,0 +1,46 @@
+appId: com.mamare.ffad5x.bamborca
+productName: FF-AD5X BambOrca Slicer
+copyright: Copyright © 2026 FF-AD5X BambOrca Contributors (MIT + Embedded OrcaSlicer AGPLv3)
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+extraResources:
+  - from: vendor/orca-engine
+    to: orca-engine
+    filter:
+      - "**/*"
+  - from: ai-segmenter
+    to: ai-segmenter
+    filter:
+      - "**/*"
+      - "!.venv/**"
+      - "!__pycache__/**"
+asar: true
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  artifactName: "${productName}-Setup-${version}-${arch}.${ext}"
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: FF-AD5X BambOrca Slicer
+portable:
+  artifactName: "${productName}-Portable-${version}-${arch}.${ext}"
+linux:
+  target:
+    - AppImage
+  category: Graphics
+mac:
+  target:
+    - dmg
+  category: public.app-category.graphics-design

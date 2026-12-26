@@ -1,0 +1,65 @@
+name: Build Windows Desktop Installer (.exe)
+
+on:
+  push:
+    branches: [main, "feat/**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Download & Stage Embedded OrcaSlicer C++ Portable Engine (v2.5.4 x64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/OrcaSlicer/OrcaSlicer/releases/download/v2.5.4/OrcaSlicer_Windows_V2.5.4_x64_portable.zip"
+          $zipPath = "$env:TEMP\orca-portable.zip"
+          $stageDir = "$env:TEMP\orca-stage"
+          Write-Host "Downloading OrcaSlicer Portable Engine v2.5.4 x64..."
+          curl.exe -fsSL --retry 3 -o $zipPath $url
+          if (Test-Path $stageDir) { Remove-Item -Recurse -Force $stageDir }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          tar.exe -xf $zipPath -C $stageDir
+          $exe = Get-ChildItem -Path $stageDir -Filter "orca-slicer.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "orca-slicer.exe not found inside portable archive!" }
+          $srcRoot = $exe.DirectoryName
+          New-Item -ItemType Directory -Force -Path "vendor\orca-engine" | Out-Null
+          Copy-Item -Path "$srcRoot\*" -Destination "vendor\orca-engine" -Recurse -Force
+          Write-Host "Staged embedded OrcaSlicer engine at vendor\orca-engine\orca-slicer.exe"
+          Get-Item "vendor\orca-engine\orca-slicer.exe"
+
+      - name: Typecheck
+        run: bun run lint
+
+      - name: Run unit and protocol integration tests
+        run: bun test tests/
+
+      - name: Smoke test embedded OrcaSlicer C++ v2.5.4 CLI (STL + multicolor 3MF)
+        run: bun run scripts/test-orca-cli-windows.ts
+
+      - name: Build renderer and Electron main
+        run: bun run build && bun run build:electron
+
+      - name: Package Autonomous Windows NSIS Installer & Portable EXE
+        run: bunx electron-builder --win --x64 --publish never
+
+      - name: Upload Windows EXE Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FF-AD5X-BambOrca-Slicer-Windows-x64
+          path: |
+            release/*.exe
+            release/*.blockmap
