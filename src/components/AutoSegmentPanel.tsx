@@ -522,12 +522,47 @@ export function AutoSegmentPanel({
       onToast('Não foi possível gerar peças válidas.', 'err');
       return;
     }
+
+    let nextOptions = options;
+    if (options?.syncColorsHex || options?.isolateFirstPlate) {
+      const plate1Part = parts.find((p) => (p.plateGroup ?? 1) === 1) ?? parts[0];
+      const extractedSlotColors: Array<string | null> = [null, null, null, null];
+      for (const reg of plate1Part.segmentedRegions ?? []) {
+        const sIdx = Math.max(0, Math.min(3, reg.assignedSlot ?? 0));
+        if (!extractedSlotColors[sIdx]) extractedSlotColors[sIdx] = reg.colorHex;
+      }
+      if (extractedSlotColors.some(Boolean)) {
+        nextOptions = { ...options, syncColorsHex: extractedSlotColors };
+      }
+    }
+
     onExtractMultipart(
       model.id,
       parts,
       mode === 'by_plate_group' ? 'Multi-Partes por Mesa IFS' : 'Peças Monocor (0 Purga)',
-      options
+      nextOptions
     );
+    onClose();
+  };
+
+  const handleKeepWhole4Colors = () => {
+    if (!model) return;
+    const effectiveMethod = colorInfo.hasMultipleColors ? 'glb_texture_colors' : 'smart_parts';
+    const res = autoSegmentMesh(model, {
+      method: effectiveMethod,
+      angleThresholdDeg: angleThreshold,
+      targetParts: 4,
+      maxColorsPerPlate: 4,
+      minimizeSwaps: true,
+      cleanMicroIslands: true,
+    });
+    onUpdateModel(model.id, {
+      segmentedRegions: res.regions,
+      faceSlotMap: res.faceSlotMap,
+    });
+    setLastConfidencePct(res.estimatedConfidencePct ?? null);
+    setLastRemovedIslands(res.removedMicroIslands ?? 0);
+    onSyncAndSliceCurrent(res.plateSummary[0]?.slotColors ?? []);
     onClose();
   };
 
@@ -1313,6 +1348,9 @@ export function AutoSegmentPanel({
                       Recomendado
                     </span>
                   </div>
+                  <p className="text-[10px] text-[#a7f3d0]/85 leading-snug">
+                    Cortes sólidos com tampa plana fechada (pescoço/cintura — até 4 cores IFS por peça, prontas para imprimir e colar).
+                  </p>
                   <button
                     onClick={() =>
                       handleExtract('by_plate_group', {
@@ -1338,6 +1376,15 @@ export function AutoSegmentPanel({
                     Só gerar as {plateSummary.length} peças na mesa (sem fatiar)
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={handleKeepWhole4Colors}
+                  className="w-full py-2 px-3 rounded-lg bg-[#1d2838] hover:bg-[#263449] border border-[#38bdf8]/40 text-[#7dd3fc] font-semibold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#38bdf8]" />
+                  <span>Manter peça inteira em 4 cores (sem cortar)</span>
+                </button>
 
                 <button
                   onClick={() =>

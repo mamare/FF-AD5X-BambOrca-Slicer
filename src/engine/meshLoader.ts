@@ -59,6 +59,208 @@ export function normalizeToPrinterZUp(raw: THREE.BufferGeometry): {
   };
 }
 
+/**
+ * Computes the signed volume of a non-indexed triangle position buffer (x,y,z per vertex)
+ * relative to its bounding-box center for numerical precision. Positive = outward CCW winding.
+ */
+export function computeSignedVolume(positions: Float32Array): number {
+  const triCount = Math.floor(positions.length / 9);
+  if (triCount < 4) return 0;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  for (let i = 0; i < triCount * 9; i += 3) {
+    const x = positions[i];
+    const y = positions[i + 1];
+    const z = positions[i + 2];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+
+  let vol6 = 0;
+  for (let t = 0; t < triCount; t++) {
+    const b = t * 9;
+    const ax = positions[b] - cx;
+    const ay = positions[b + 1] - cy;
+    const az = positions[b + 2] - cz;
+    const bx = positions[b + 3] - cx;
+    const by = positions[b + 4] - cy;
+    const bz = positions[b + 5] - cz;
+    const dx = positions[b + 6] - cx;
+    const dy = positions[b + 7] - cy;
+    const dz = positions[b + 8] - cz;
+    vol6 +=
+      ax * (by * dz - bz * dy) +
+      ay * (bz * dx - bx * dz) +
+      az * (bx * dy - by * dx);
+  }
+  return vol6 / 6;
+}
+
+function flipTriangleInPlace(positions: Float32Array, triIdx: number): void {
+  const b = triIdx * 9;
+  const t1x = positions[b + 3];
+  const t1y = positions[b + 4];
+  const t1z = positions[b + 5];
+  positions[b + 3] = positions[b + 6];
+  positions[b + 4] = positions[b + 7];
+  positions[b + 5] = positions[b + 8];
+  positions[b + 6] = t1x;
+  positions[b + 7] = t1y;
+  positions[b + 8] = t1z;
+}
+
+/**
+ * Ensures closed shells in a non-indexed triangle position array have outward (positive signed volume)
+ * winding. Flips vertices (v1, v2) in place so triangle indices stay 100% aligned with `triangleColorsRgb`.
+ */
+export function ensureOutwardWinding(positions: Float32Array): boolean {
+  const triCount = Math.floor(positions.length / 9);
+  if (triCount < 4) return false;
+
+  if (triCount > 160000) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    for (let i = 0; i < triCount * 9; i += 3) {
+      const x = positions[i];
+      const y = positions[i + 1];
+      const z = positions[i + 2];
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    const bboxVol = Math.max(0, (maxX - minX) * (maxY - minY) * (maxZ - minZ));
+    const vol = computeSignedVolume(positions);
+    if (vol < 0 && Math.abs(vol) > Math.max(1e-5, bboxVol * 1e-4)) {
+      for (let t = 0; t < triCount; t++) flipTriangleInPlace(positions, t);
+      return true;
+    }
+    return false;
+  }
+
+  // Group triangles into welded connected shells (1e-3 unit precision) via iterative Union-Find
+  const parent = new Int32Array(triCount);
+  for (let t = 0; t < triCount; t++) parent[t] = t;
+
+  const find = (x: number): number => {
+    let r = x;
+    while (parent[r] !== r) r = parent[r];
+    let cur = x;
+    while (parent[cur] !== r) {
+      const next = parent[cur];
+      parent[cur] = r;
+      cur = next;
+    }
+    return r;
+  };
+  const union = (a: number, b: number): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) {
+      if (ra < rb) parent[rb] = ra;
+      else parent[ra] = rb;
+    }
+  };
+
+  const vertOwner = new Map<string, number>();
+  for (let t = 0; t < triCount; t++) {
+    const b = t * 9;
+    for (let k = 0; k < 3; k++) {
+      const off = b + k * 3;
+      const key = `${Math.round(positions[off] * 1000)}_${Math.round(positions[off + 1] * 1000)}_${Math.round(positions[off + 2] * 1000)}`;
+      const existing = vertOwner.get(key);
+      if (existing === undefined) {
+        vertOwner.set(key, t);
+      } else {
+        union(existing, t);
+      }
+    }
+  }
+
+  const compTris = new Map<number, number[]>();
+  for (let t = 0; t < triCount; t++) {
+    const r = find(t);
+    let list = compTris.get(r);
+    if (!list) {
+      list = [];
+      compTris.set(r, list);
+    }
+    list.push(t);
+  }
+
+  let anyFlipped = false;
+  for (const list of compTris.values()) {
+    if (list.length < 4) continue;
+    let minX = Infinity;
+    let minY = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let maxZ = -Infinity;
+    for (const t of list) {
+      const b = t * 9;
+      for (let k = 0; k < 3; k++) {
+        const off = b + k * 3;
+        const x = positions[off];
+        const y = positions[off + 1];
+        const z = positions[off + 2];
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+    }
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const bboxVol = Math.max(0, (maxX - minX) * (maxY - minY) * (maxZ - minZ));
+
+    let vol6 = 0;
+    for (const t of list) {
+      const b = t * 9;
+      const ax = positions[b] - cx;
+      const ay = positions[b + 1] - cy;
+      const az = positions[b + 2] - cz;
+      const bx = positions[b + 3] - cx;
+      const by = positions[b + 4] - cy;
+      const bz = positions[b + 5] - cz;
+      const dx = positions[b + 6] - cx;
+      const dy = positions[b + 7] - cy;
+      const dz = positions[b + 8] - cz;
+      vol6 +=
+        ax * (by * dz - bz * dy) +
+        ay * (bz * dx - bx * dz) +
+        az * (bx * dy - by * dx);
+    }
+    const vol = vol6 / 6;
+    if (vol < 0 && Math.abs(vol) > Math.max(1e-5, bboxVol * 1e-4)) {
+      for (const t of list) flipTriangleInPlace(positions, t);
+      anyFlipped = true;
+    }
+  }
+  return anyFlipped;
+}
+
 function makeBoxZUp(w: number, d: number, h: number, cx = 0, cy = 0, cz = 0): THREE.BufferGeometry {
   // BoxGeometry(width=X, height=Y, depth=Z) -> we map depth=Y and height=Z directly!
   const g = new THREE.BoxGeometry(w, d, h);
@@ -258,26 +460,50 @@ export async function parseGLB(buffer: ArrayBuffer): Promise<{
     }
 
     const triCount = Math.floor(posAttr.count / 3);
-    const mat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
-    const stdMat = mat as THREE.MeshStandardMaterial | THREE.MeshBasicMaterial | undefined;
-    const texData = sampleTextureImageData(stdMat?.map);
+    const matList = Array.isArray(obj.material) ? obj.material : [obj.material];
+    const matInfos = matList.map((rawMat) => {
+      const std = rawMat as THREE.MeshStandardMaterial | THREE.MeshBasicMaterial | undefined;
+      return {
+        stdMat: std,
+        texData: sampleTextureImageData(std?.map),
+        baseColor: std && 'color' in std && std.color ? std.color.clone() : new THREE.Color('#cbd5e1'),
+        flipY: std?.map ? std.map.flipY : false,
+      };
+    });
+    const hasGroups = Array.isArray(obj.material) && nonIdx.groups.length > 0;
     const uvAttr = nonIdx.attributes.uv;
     const colorAttr = nonIdx.attributes.color;
-    const baseColor = stdMat && 'color' in stdMat && stdMat.color ? stdMat.color.clone() : new THREE.Color('#cbd5e1');
-    const flipY = stdMat?.map ? stdMat.map.flipY : false;
 
-    if (texData || colorAttr || (stdMat && 'color' in stdMat)) {
+    if (matInfos.some((mi) => mi.texData || (mi.stdMat && 'color' in mi.stdMat)) || colorAttr) {
       hasAnyColorInfo = true;
     }
 
+    const resolveMatInfo = (triIdx: number) => {
+      if (!hasGroups) return matInfos[0];
+      const vStart = triIdx * 3;
+      for (const grp of nonIdx.groups) {
+        if (vStart >= grp.start && vStart < grp.start + grp.count) {
+          return matInfos[grp.materialIndex ?? 0] ?? matInfos[0];
+        }
+      }
+      return matInfos[0];
+    };
+
     const bakedMatrix = new THREE.Matrix4().multiplyMatrices(yUpToZUp, obj.matrixWorld);
+    const negDet = bakedMatrix.determinant() < 0;
     const posOut = new Float32Array(triCount * 9);
     const rgbOut = new Uint8Array(triCount * 3);
 
     for (let t = 0; t < triCount; t++) {
       const i0 = t * 3;
+      const mi = resolveMatInfo(t);
+      const texData = mi?.texData ?? null;
+      const baseColor = mi?.baseColor ?? new THREE.Color('#cbd5e1');
+      const flipY = mi?.flipY ?? false;
+
       for (let k = 0; k < 3; k++) {
-        v.fromBufferAttribute(posAttr, i0 + k).applyMatrix4(bakedMatrix);
+        const srcK = negDet ? (k === 0 ? 0 : k === 1 ? 2 : 1) : k;
+        v.fromBufferAttribute(posAttr, i0 + srcK).applyMatrix4(bakedMatrix);
         const dst = (i0 + k) * 3;
         posOut[dst] = v.x;
         posOut[dst + 1] = v.y;
@@ -320,6 +546,7 @@ export async function parseGLB(buffer: ArrayBuffer): Promise<{
       rgbOut[t * 3 + 2] = b;
     }
 
+    ensureOutwardWinding(posOut);
     positionChunks.push(posOut);
     rgbChunks.push(rgbOut);
     nonIdx.dispose();
@@ -413,13 +640,15 @@ export function parseFBX(buffer: ArrayBuffer): {
     }
 
     const bakedMatrix = new THREE.Matrix4().multiplyMatrices(yUpToZUp, obj.matrixWorld);
+    const negDet = bakedMatrix.determinant() < 0;
     const posOut = new Float32Array(triCount * 9);
     const rgbOut = new Uint8Array(triCount * 3);
 
     for (let t = 0; t < triCount; t++) {
       const i0 = t * 3;
       for (let k = 0; k < 3; k++) {
-        v.fromBufferAttribute(posAttr, i0 + k).applyMatrix4(bakedMatrix);
+        const srcK = negDet ? (k === 0 ? 0 : k === 1 ? 2 : 1) : k;
+        v.fromBufferAttribute(posAttr, i0 + srcK).applyMatrix4(bakedMatrix);
         const dst = (i0 + k) * 3;
         posOut[dst] = v.x;
         posOut[dst + 1] = v.y;
@@ -460,6 +689,7 @@ export function parseFBX(buffer: ArrayBuffer): {
       rgbOut[t * 3 + 2] = b;
     }
 
+    ensureOutwardWinding(posOut);
     positionChunks.push(posOut);
     rgbChunks.push(rgbOut);
     nonIdx.dispose();
@@ -532,7 +762,13 @@ export async function loadModelFromBuffer(
     throw new Error('Formato não suportado. Use .stl, .obj, .3mf, .glb, .gltf ou .fbx.');
   }
 
-  const { geometry, dimensions, triangleCount } = normalizeToPrinterZUp(rawGeo);
+  const preparedGeo = rawGeo.index ? rawGeo.toNonIndexed() : rawGeo;
+  const posArr = preparedGeo.attributes.position?.array;
+  if (posArr instanceof Float32Array) {
+    ensureOutwardWinding(posArr);
+  }
+  const { geometry, dimensions, triangleCount } = normalizeToPrinterZUp(preparedGeo);
+  if (preparedGeo !== rawGeo) preparedGeo.dispose();
   rawGeo.dispose();
 
   return {

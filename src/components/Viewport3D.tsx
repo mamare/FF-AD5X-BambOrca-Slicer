@@ -876,6 +876,8 @@ export function Viewport3D({
         vertexColors: true,
         roughness: 0.42,
         metalness: 0.08,
+        side: THREE.DoubleSide,
+        shadowSide: THREE.FrontSide,
         emissive: new THREE.Color(0x000000),
         emissiveIntensity: 0,
       });

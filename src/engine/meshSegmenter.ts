@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { SceneModel, SegmentedRegion } from '../types/slicer';
-import { normalizeToPrinterZUp } from './meshLoader';
-import { autoArrangeModels } from './stlExporter';
+import { ensureOutwardWinding, normalizeToPrinterZUp } from './meshLoader';
+import { autoArrangeModels, cutModelAtHeight } from './stlExporter';
 
 export interface AutoSegmentOptions {
   method: 'glb_texture_colors' | 'smart_parts' | 'relief_emboss' | 'height_zones';
@@ -1291,11 +1291,436 @@ export function autoSegmentMesh(model: SceneModel, options: AutoSegmentOptions):
   };
 }
 
+function analyzeConnectedComponents(
+  posAttr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute
+): { componentCount: number; largestComponentRatio: number; compOfTri: Int32Array } {
+  const triCount = Math.floor(posAttr.count / 3);
+  const compOfTri = new Int32Array(triCount);
+  if (triCount === 0) {
+    return { componentCount: 0, largestComponentRatio: 0, compOfTri };
+  }
+
+  const parent = new Int32Array(triCount);
+  for (let t = 0; t < triCount; t++) parent[t] = t;
+
+  const find = (x: number): number => {
+    let r = x;
+    while (parent[r] !== r) r = parent[r];
+    let cur = x;
+    while (parent[cur] !== r) {
+      const next = parent[cur];
+      parent[cur] = r;
+      cur = next;
+    }
+    return r;
+  };
+  const union = (a: number, b: number): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) {
+      if (ra < rb) parent[rb] = ra;
+      else parent[ra] = rb;
+    }
+  };
+
+  // Weld vertices at 0.05mm precision to detect whether the mesh is a single continuous shell
+  const vertOwner = new Map<string, number>();
+  for (let t = 0; t < triCount; t++) {
+    const i0 = t * 3;
+    for (let k = 0; k < 3; k++) {
+      const vx = posAttr.getX(i0 + k);
+      const vy = posAttr.getY(i0 + k);
+      const vz = posAttr.getZ(i0 + k);
+      const key = `${Math.round(vx * 20)}_${Math.round(vy * 20)}_${Math.round(vz * 20)}`;
+      const existing = vertOwner.get(key);
+      if (existing === undefined) {
+        vertOwner.set(key, t);
+      } else {
+        union(existing, t);
+      }
+    }
+  }
+
+  const compArea = new Map<number, number>();
+  let totalArea = 0;
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  const ab = new THREE.Vector3();
+  const ac = new THREE.Vector3();
+  const cross = new THREE.Vector3();
+  const rootToId = new Map<number, number>();
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = t * 3;
+    a.fromBufferAttribute(posAttr, i0);
+    b.fromBufferAttribute(posAttr, i0 + 1);
+    c.fromBufferAttribute(posAttr, i0 + 2);
+    ab.subVectors(b, a);
+    ac.subVectors(c, a);
+    const area = Math.max(1e-6, cross.crossVectors(ab, ac).length() * 0.5);
+    const r = find(t);
+    let id = rootToId.get(r);
+    if (id === undefined) {
+      id = rootToId.size;
+      rootToId.set(r, id);
+    }
+    compOfTri[t] = id;
+    compArea.set(id, (compArea.get(id) ?? 0) + area);
+    totalArea += area;
+  }
+
+  let maxArea = 0;
+  for (const ar of compArea.values()) {
+    if (ar > maxArea) maxArea = ar;
+  }
+
+  return {
+    componentCount: rootToId.size,
+    largestComponentRatio: totalArea > 0 ? maxArea / totalArea : 0,
+    compOfTri,
+  };
+}
+
+function segmentLengthAtZ(
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number,
+  cx: number,
+  cy: number,
+  cz: number,
+  z: number
+): number {
+  const hits: Array<[number, number]> = [];
+  const checkEdge = (x1: number, y1: number, z1: number, x2: number, y2: number, z2: number) => {
+    const d1 = z1 - z;
+    const d2 = z2 - z;
+    if ((d1 < 0 && d2 > 0) || (d1 > 0 && d2 < 0)) {
+      const t = (z - z1) / (z2 - z1);
+      hits.push([x1 + (x2 - x1) * t, y1 + (y2 - y1) * t]);
+    }
+  };
+  checkEdge(ax, ay, az, bx, by, bz);
+  checkEdge(bx, by, bz, cx, cy, cz);
+  checkEdge(cx, cy, cz, ax, ay, az);
+  if (hits.length === 2) {
+    return Math.hypot(hits[1][0] - hits[0][0], hits[1][1] - hits[0][1]);
+  }
+  return 0;
+}
+
+/**
+ * Splits a continuous single-shell figurine (such as a textured GLB statue) into 2 or 3
+ * watertight solid capped horizontal sections chosen near neck/waist perimeter minima so each
+ * physical section uses at most `maxColorsPerPlate` (4) AD5X IFS filaments.
+ */
+export function splitModelIntoSolidColorSections(
+  model: SceneModel,
+  regions: SegmentedRegion[],
+  maxColorsPerPlate = 4,
+  targetSections?: number
+): SceneModel[] {
+  const limit = Math.max(1, Math.min(4, maxColorsPerPlate));
+  const posAttr = model.geometry.attributes.position;
+  const triCount = Math.floor(posAttr.count / 3);
+  if (triCount < 8) return [];
+
+  // Bake current rotation & scale into a clean Z-up working model (preserving outward winding)
+  const xform = new THREE.Matrix4().compose(
+    new THREE.Vector3(0, 0, 0),
+    new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(model.rotation[0]),
+        THREE.MathUtils.degToRad(model.rotation[1]),
+        THREE.MathUtils.degToRad(model.rotation[2]),
+        'XYZ'
+      )
+    ),
+    new THREE.Vector3(model.scale[0], model.scale[1], model.scale[2])
+  );
+  const negDet = xform.determinant() < 0;
+  const bakedPos = new Float32Array(triCount * 9);
+  const v = new THREE.Vector3();
+  for (let t = 0; t < triCount; t++) {
+    const i0 = t * 3;
+    for (let k = 0; k < 3; k++) {
+      const srcK = negDet ? (k === 0 ? 0 : k === 1 ? 2 : 1) : k;
+      v.fromBufferAttribute(posAttr, i0 + srcK).applyMatrix4(xform);
+      const dst = (i0 + k) * 3;
+      bakedPos[dst] = v.x;
+      bakedPos[dst + 1] = v.y;
+      bakedPos[dst + 2] = v.z;
+    }
+  }
+  ensureOutwardWinding(bakedPos);
+
+  const bakedRaw = new THREE.BufferGeometry();
+  bakedRaw.setAttribute('position', new THREE.BufferAttribute(bakedPos, 3));
+  const normBaked = normalizeToPrinterZUp(bakedRaw);
+  bakedRaw.dispose();
+
+  const bPos = normBaked.geometry.attributes.position;
+  const totalH = Math.max(0.5, normBaked.dimensions[2]);
+  const triAreas = new Float32Array(triCount);
+  const triCz = new Float32Array(triCount);
+  const triMinZ = new Float32Array(triCount);
+  const triMaxZ = new Float32Array(triCount);
+  const triColorIdx = new Int32Array(triCount).fill(-1);
+  let totalArea = 0;
+
+  const p0 = new THREE.Vector3();
+  const p1 = new THREE.Vector3();
+  const p2 = new THREE.Vector3();
+  const e1 = new THREE.Vector3();
+  const e2 = new THREE.Vector3();
+  const cr = new THREE.Vector3();
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = t * 3;
+    p0.fromBufferAttribute(bPos, i0);
+    p1.fromBufferAttribute(bPos, i0 + 1);
+    p2.fromBufferAttribute(bPos, i0 + 2);
+    const area = Math.max(1e-6, cr.crossVectors(e1.subVectors(p1, p0), e2.subVectors(p2, p0)).length() * 0.5);
+    triAreas[t] = area;
+    triCz[t] = (p0.z + p1.z + p2.z) / 3;
+    triMinZ[t] = Math.min(p0.z, p1.z, p2.z);
+    triMaxZ[t] = Math.max(p0.z, p1.z, p2.z);
+    totalArea += area;
+  }
+
+  let numClusters = regions.length;
+  regions.forEach((r, idx) => {
+    for (const ti of r.triangleIndices) {
+      if (ti >= 0 && ti < triCount) triColorIdx[ti] = idx;
+    }
+  });
+
+  // Ensure every triangle belongs to a valid cluster bucket
+  if (numClusters === 0) {
+    numClusters = 1;
+    triColorIdx.fill(0);
+  } else {
+    for (let t = 0; t < triCount; t++) {
+      if (triColorIdx[t] < 0) triColorIdx[t] = 0;
+    }
+  }
+
+  // Scan 36 candidate Z planes from 0.15*H to 0.85*H
+  const numCandidates = 36;
+  const zVals = new Float32Array(numCandidates);
+  const perimeters = new Float32Array(numCandidates);
+  const cumHist: Float64Array[] = [];
+  const totalHist = new Float64Array(numClusters);
+
+  for (let t = 0; t < triCount; t++) {
+    totalHist[triColorIdx[t]] += triAreas[t];
+  }
+
+  for (let i = 0; i < numCandidates; i++) {
+    const frac = 0.15 + (0.70 * i) / (numCandidates - 1);
+    const z = frac * totalH;
+    zVals[i] = z;
+    cumHist.push(new Float64Array(numClusters));
+  }
+
+  for (let t = 0; t < triCount; t++) {
+    const cz = triCz[t];
+    const ci = triColorIdx[t];
+    const ar = triAreas[t];
+    const mn = triMinZ[t];
+    const mx = triMaxZ[t];
+    for (let i = 0; i < numCandidates; i++) {
+      const z = zVals[i];
+      if (cz <= z) cumHist[i][ci] += ar;
+      if (mn < z && mx > z) {
+        const i0 = t * 3;
+        perimeters[i] += segmentLengthAtZ(
+          bPos.getX(i0),
+          bPos.getY(i0),
+          bPos.getZ(i0),
+          bPos.getX(i0 + 1),
+          bPos.getY(i0 + 1),
+          bPos.getZ(i0 + 1),
+          bPos.getX(i0 + 2),
+          bPos.getY(i0 + 2),
+          bPos.getZ(i0 + 2),
+          z
+        );
+      }
+    }
+  }
+
+  let maxPerim = 1e-6;
+  for (let i = 0; i < numCandidates; i++) {
+    if (perimeters[i] > maxPerim) maxPerim = perimeters[i];
+  }
+
+  const intervalOverflow = (lowIdx: number, highIdx: number): number => {
+    const areas: number[] = [];
+    for (let ci = 0; ci < numClusters; ci++) {
+      const hiVal = highIdx < 0 ? totalHist[ci] : cumHist[highIdx][ci];
+      const loVal = lowIdx < 0 ? 0 : cumHist[lowIdx][ci];
+      const d = hiVal - loVal;
+      if (d > 1e-6) areas.push(d);
+    }
+    if (areas.length <= limit) return 0;
+    areas.sort((a, b) => b - a);
+    let overflow = 0;
+    for (let j = limit; j < areas.length; j++) overflow += areas[j];
+    return overflow;
+  };
+
+  let bestCutIndices: number[] = [Math.floor(numCandidates / 2)];
+  let bestScore = Infinity;
+  let best2OverflowFrac = 1;
+
+  // Evaluate 1-cut (2 solid sections)
+  for (let i = 0; i < numCandidates; i++) {
+    const ov = intervalOverflow(-1, i) + intervalOverflow(i, -1);
+    const ovFrac = ov / Math.max(1e-6, totalArea);
+    const normPerim = perimeters[i] / maxPerim;
+    const score = ovFrac * 140 + normPerim * 16;
+    if (ovFrac < best2OverflowFrac) best2OverflowFrac = ovFrac;
+    if (score < bestScore) {
+      bestScore = score;
+      bestCutIndices = [i];
+    }
+  }
+
+  // Evaluate 2-cut (3 solid sections) when requested or when 2 sections still overflow > 6% area
+  const desiredSections = targetSections ?? (best2OverflowFrac > 0.06 ? 3 : 2);
+  if (desiredSections >= 3 || best2OverflowFrac > 0.06) {
+    for (let i = 0; i < numCandidates - 1; i++) {
+      if (zVals[i] < 0.14 * totalH) continue;
+      for (let j = i + 1; j < numCandidates; j++) {
+        if (zVals[j] - zVals[i] < 0.18 * totalH || totalH - zVals[j] < 0.14 * totalH) continue;
+        const ov = intervalOverflow(-1, i) + intervalOverflow(i, j) + intervalOverflow(j, -1);
+        const ovFrac = ov / Math.max(1e-6, totalArea);
+        const avgPerim = (perimeters[i] + perimeters[j]) / (2 * maxPerim);
+        const score = ovFrac * 140 + avgPerim * 16 + 3.5;
+        if (score < bestScore) {
+          bestScore = score;
+          bestCutIndices = [i, j];
+        }
+      }
+    }
+  }
+
+  const cutZs = bestCutIndices.map((idx) => Number(zVals[idx].toFixed(2))).sort((a, b) => a - b);
+  const workingModel: SceneModel = {
+    ...model,
+    geometry: normBaked.geometry,
+    dimensions: normBaked.dimensions,
+    triangleCount: normBaked.triangleCount,
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    faceSlotMap: model.faceSlotMap ? { ...model.faceSlotMap } : undefined,
+    triangleColorsRgb: model.triangleColorsRgb ? new Uint8Array(model.triangleColorsRgb) : undefined,
+    segmentedRegions: undefined,
+  };
+
+  // Sequential watertight planar cuts (bottom -> middle -> top)
+  const rawPieces: SceneModel[] = [];
+  let remaining: SceneModel = workingModel;
+  let prevCutZ = 0;
+  for (const zAbs of cutZs) {
+    const relCut = zAbs - prevCutZ;
+    if (relCut <= 0.5 || relCut >= remaining.dimensions[2] - 0.5) continue;
+    const split = cutModelAtHeight(remaining, relCut);
+    if (!split) continue;
+    rawPieces.push(split.bottom);
+    remaining = split.top;
+    prevCutZ = zAbs;
+  }
+  rawPieces.push(remaining);
+
+  if (rawPieces.length < 2) {
+    normBaked.geometry.dispose();
+    return [];
+  }
+
+  const sectionNames =
+    rawPieces.length === 2
+      ? ['Base / Corpo', 'Cabeça / Topo']
+      : ['Base / Pernas', 'Tronco / Meio', 'Cabeça / Topo'];
+
+  const solidParts: SceneModel[] = rawPieces.map((piece, idx) => {
+    const plateGroup = idx + 1;
+    let segmentedRegions: SegmentedRegion[] = [];
+    let faceSlotMap: Record<number, 0 | 1 | 2 | 3> | undefined;
+    let primarySlot: 0 | 1 | 2 | 3 = 0;
+    let distinctCount = 1;
+
+    if (piece.triangleColorsRgb && piece.triangleColorsRgb.length >= piece.triangleCount * 3) {
+      const pieceColors = analyzeModelColors(piece.triangleColorsRgb);
+      const targetK = pieceColors.hasMultipleColors
+        ? Math.max(2, Math.min(limit, pieceColors.estimatedColors))
+        : 2;
+      const seg = autoSegmentMesh(piece, {
+        method: pieceColors.hasMultipleColors ? 'glb_texture_colors' : 'smart_parts',
+        angleThresholdDeg: 32,
+        targetParts: targetK,
+        maxColorsPerPlate: limit,
+        minimizeSwaps: true,
+        cleanMicroIslands: true,
+      });
+      if (seg.regions.length > 0) {
+        segmentedRegions = seg.regions.map((r, rIdx) => ({
+          ...r,
+          id: rIdx + 1,
+          plateGroup,
+        }));
+        const slotMap = applyRegionsToFaceSlotMap(segmentedRegions);
+        const slotSet = new Set(Object.values(slotMap));
+        distinctCount = Math.max(1, slotSet.size);
+        primarySlot = segmentedRegions[0].assignedSlot;
+        faceSlotMap = distinctCount > 1 ? slotMap : undefined;
+      }
+    } else if (piece.faceSlotMap) {
+      const seenSlots = Array.from(new Set(Object.values(piece.faceSlotMap))).sort((a, b) => a - b);
+      const remap = new Map<number, 0 | 1 | 2 | 3>();
+      seenSlots.slice(0, limit).forEach((s, si) => remap.set(s, si as 0 | 1 | 2 | 3));
+      const remapped: Record<number, 0 | 1 | 2 | 3> = {};
+      for (const [tiStr, rawS] of Object.entries(piece.faceSlotMap)) {
+        remapped[Number(tiStr)] = remap.get(rawS) ?? 0;
+      }
+      distinctCount = Math.max(1, new Set(Object.values(remapped)).size);
+      primarySlot = remapped[0] ?? 0;
+      faceSlotMap = distinctCount > 1 ? remapped : undefined;
+    }
+
+    const partLabel = sectionNames[idx] ?? `Seção ${plateGroup}`;
+    const suffix = distinctCount > 1 ? `(${distinctCount} cores IFS)` : '(Monocor)';
+    return {
+      ...piece,
+      id: `${model.id}_solid_${plateGroup}_${Date.now()}_${idx}`,
+      name: `${model.name} — Parte ${plateGroup} (${partLabel}) ${suffix}`,
+      slotIndex: primarySlot,
+      faceSlotMap,
+      segmentedRegions: segmentedRegions.length > 0 ? segmentedRegions : undefined,
+      plateGroup,
+      colorBands: [],
+      visible: true,
+    };
+  });
+
+  // Dispose temporary working mesh if it wasn't reused directly as a piece
+  if (!rawPieces.some((p) => p.geometry === normBaked.geometry)) {
+    normBaked.geometry.dispose();
+  }
+
+  return autoArrangeModels(solidParts);
+}
+
 /**
  * Extracts segmented parts into separate printable physical `SceneModel` pieces on the AD5X bed!
- * - `by_plate_group`: Creates 1 physical sub-assembly per Plate Group (e.g. Cabeça [4 cores], Tronco [3 cores],
- *   Botas [4 cores], Base [1 cor]), PRESERVING internal multi-color `faceSlotMap` so each part prints in
- *   up to 4 IFS colors on the AD5X with minimal waste!
+ * - `by_plate_group`: For continuous single-shell figurines (largest welded component >= 70% area)
+ *   spanning >= 2 plate groups, cuts watertight solid horizontal sections near neck/waist minima
+ *   so every piece prints solidly in <= 4 IFS colors. For multi-shell kits, groups intact shells.
  * - `by_region`: Creates 1 single-color physical part per segmented region (0 purge waste, glue/snap assembly!).
  */
 export function extractRegionsToMultipartModels(
@@ -1303,6 +1728,22 @@ export function extractRegionsToMultipartModels(
   regions: SegmentedRegion[],
   mode: 'by_plate_group' | 'by_region'
 ): SceneModel[] {
+  if (mode === 'by_plate_group') {
+    const plateGroups = new Set(regions.map((r) => Math.max(1, r.plateGroup || 1)));
+    if (plateGroups.size >= 2) {
+      const comps = analyzeConnectedComponents(model.geometry.attributes.position);
+      if (comps.largestComponentRatio >= 0.70) {
+        const solid = splitModelIntoSolidColorSections(
+          model,
+          regions,
+          4,
+          Math.min(3, plateGroups.size)
+        );
+        if (solid.length >= 2) return solid;
+      }
+    }
+  }
+
   const posAttr = model.geometry.attributes.position;
   const origRgb = model.triangleColorsRgb;
   const groups = new Map<

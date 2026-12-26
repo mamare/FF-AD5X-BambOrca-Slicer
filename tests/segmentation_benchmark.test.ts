@@ -1,15 +1,23 @@
 import { describe, expect, test } from 'bun:test';
+import fs from 'fs';
+import path from 'path';
 import * as THREE from 'three';
 import { createDefaultFlushSettings, DEFAULT_IFS_SLOTS, PROCESS_PRESETS } from '../src/data/ad5xPresets';
-import { normalizeToPrinterZUp } from '../src/engine/meshLoader';
+import {
+  computeSignedVolume,
+  ensureOutwardWinding,
+  normalizeToPrinterZUp,
+} from '../src/engine/meshLoader';
 import {
   autoSegmentMesh,
+  extractRegionsToMultipartModels,
   hexToRgb,
   paintSmartCreaseFill,
   projectReferenceImageColors,
 } from '../src/engine/meshSegmenter';
 import { evaluatePrintabilityGuard } from '../src/engine/printabilityGuard';
 import { slicePlate } from '../src/engine/slicerEngine';
+import { cutModelAtHeight } from '../src/engine/stlExporter';
 import type { SceneModel } from '../src/types/slicer';
 
 const PART_DEFS: Array<{
@@ -497,5 +505,191 @@ describe('Segmentation (>= 80%) & AD5X Printability Guard (>= 96%) Benchmarks', 
     console.log(`[BENCH 6] Print Guard after fixes=${safeReport.scorePct}% (ready=${safeReport.ready})`);
     expect(safeReport.ready).toBe(true);
     expect(safeReport.scorePct).toBeGreaterThanOrEqual(96);
+  });
+
+  test('7. ensureOutwardWinding repairs inside-out and mirrored closed meshes', () => {
+    const raw = new THREE.BoxGeometry(20, 30, 40);
+    const nonIdx = raw.toNonIndexed();
+    raw.dispose();
+    const pos = new Float32Array(nonIdx.attributes.position.array as Float32Array);
+    nonIdx.dispose();
+
+    expect(computeSignedVolume(pos)).toBeCloseTo(24000, 0);
+
+    // Flip every triangle (simulates inside-out GLB)
+    for (let t = 0; t < pos.length / 9; t++) {
+      const b = t * 9;
+      for (let k = 0; k < 3; k++) {
+        const tmp = pos[b + 3 + k];
+        pos[b + 3 + k] = pos[b + 6 + k];
+        pos[b + 6 + k] = tmp;
+      }
+    }
+    expect(computeSignedVolume(pos)).toBeCloseTo(-24000, 0);
+    expect(ensureOutwardWinding(pos)).toBe(true);
+    expect(computeSignedVolume(pos)).toBeCloseTo(24000, 0);
+    expect(ensureOutwardWinding(pos)).toBe(false);
+
+    // Negative X mirror scale also flips winding until repaired
+    for (let i = 0; i < pos.length; i += 3) pos[i] = -pos[i];
+    expect(computeSignedVolume(pos)).toBeCloseTo(-24000, 0);
+    expect(ensureOutwardWinding(pos)).toBe(true);
+    expect(computeSignedVolume(pos)).toBeCloseTo(24000, 0);
+  });
+
+  test('8. Watertight capped cutModelAtHeight and continuous 8-color statue solid multi-part split', () => {
+    // Part A: Capped horizontal cut on a 30x30x40 box at Z=18
+    const boxRaw = new THREE.BoxGeometry(30, 30, 40);
+    const boxNorm = normalizeToPrinterZUp(boxRaw);
+    boxRaw.dispose();
+    const boxModel: SceneModel = {
+      id: 'solid_box',
+      name: 'solid_box',
+      geometry: boxNorm.geometry,
+      position: [0, 0, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      slotIndex: 0,
+      colorBands: [],
+      visible: true,
+      dimensions: boxNorm.dimensions,
+      triangleCount: boxNorm.triangleCount,
+    };
+
+    const cut = cutModelAtHeight(boxModel, 18);
+    expect(cut).not.toBeNull();
+    const volBot = computeSignedVolume(cut!.bottom.geometry.attributes.position.array as Float32Array);
+    const volTop = computeSignedVolume(cut!.top.geometry.attributes.position.array as Float32Array);
+    expect(volBot).toBeGreaterThan(0);
+    expect(volTop).toBeGreaterThan(0);
+    expect(Math.abs(volBot + volTop - 36000) / 36000).toBeLessThan(0.02);
+
+    // Confirm both pieces have horizontal cap triangles on the cut plane
+    const hasCapAtZ = (m: SceneModel, zTarget: number): boolean => {
+      const pa = m.geometry.attributes.position;
+      for (let t = 0; t < Math.floor(pa.count / 3); t++) {
+        const i0 = t * 3;
+        if (
+          Math.abs(pa.getZ(i0) - zTarget) < 0.05 &&
+          Math.abs(pa.getZ(i0 + 1) - zTarget) < 0.05 &&
+          Math.abs(pa.getZ(i0 + 2) - zTarget) < 0.05
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    expect(hasCapAtZ(cut!.bottom, 18)).toBe(true);
+    expect(hasCapAtZ(cut!.top, 0)).toBe(true);
+
+    // Part B: Single continuous welded watertight 8-color chibi statue (mimicking boneco_1.glb)
+    const radialSegs = 20;
+    const rings: Array<{ z: number; rx: number; ry: number; rgb: [number, number, number] }> = [
+      { z: 0, rx: 20, ry: 18, rgb: [24, 24, 28] }, // Base
+      { z: 10, rx: 18, ry: 16, rgb: [235, 190, 20] }, // Boots
+      { z: 22, rx: 14, ry: 12, rgb: [242, 244, 248] }, // Socks
+      { z: 34, rx: 18, ry: 14, rgb: [38, 152, 68] }, // Shorts
+      { z: 42, rx: 11, ry: 9, rgb: [38, 152, 68] }, // Narrow waist
+      { z: 54, rx: 20, ry: 15, rgb: [212, 38, 38] }, // Hoodie
+      { z: 66, rx: 16, ry: 13, rgb: [212, 38, 38] }, // Shoulders
+      { z: 72, rx: 8, ry: 8, rgb: [240, 196, 160] }, // Narrow neck
+      { z: 86, rx: 21, ry: 19, rgb: [240, 196, 160] }, // Face/head
+      { z: 95, rx: 22, ry: 20, rgb: [128, 78, 42] }, // Brown hair
+      { z: 102, rx: 14, ry: 12, rgb: [238, 212, 92] }, // Blonde top bangs
+    ];
+    const verts: number[] = [];
+    const rgbList: number[] = [];
+    const ringPt = (ri: number, si: number): [number, number, number] => {
+      const a = (si / radialSegs) * Math.PI * 2;
+      return [Math.cos(a) * rings[ri].rx, Math.sin(a) * rings[ri].ry, rings[ri].z];
+    };
+    const pushT = (a: [number, number, number], b: [number, number, number], c: [number, number, number], rgb: [number, number, number]) => {
+      verts.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+      rgbList.push(rgb[0], rgb[1], rgb[2]);
+    };
+
+    // Bottom cap (normal -Z)
+    const botCenter: [number, number, number] = [0, 0, rings[0].z];
+    for (let s = 0; s < radialSegs; s++) {
+      pushT(botCenter, ringPt(0, (s + 1) % radialSegs), ringPt(0, s), rings[0].rgb);
+    }
+    // Side bands (outward CCW)
+    for (let r = 0; r < rings.length - 1; r++) {
+      const col = rings[r + 1].rgb;
+      for (let s = 0; s < radialSegs; s++) {
+        const sn = (s + 1) % radialSegs;
+        const p00 = ringPt(r, s);
+        const p10 = ringPt(r, sn);
+        const p11 = ringPt(r + 1, sn);
+        const p01 = ringPt(r + 1, s);
+        pushT(p00, p10, p11, col);
+        pushT(p00, p11, p01, col);
+      }
+    }
+    // Top cap (normal +Z)
+    const lastR = rings.length - 1;
+    const topCenter: [number, number, number] = [0, 0, rings[lastR].z];
+    for (let s = 0; s < radialSegs; s++) {
+      pushT(topCenter, ringPt(lastR, s), ringPt(lastR, (s + 1) % radialSegs), rings[lastR].rgb);
+    }
+
+    const statueGeo = new THREE.BufferGeometry();
+    statueGeo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    const statueNorm = normalizeToPrinterZUp(statueGeo);
+    statueGeo.dispose();
+    const statueVol = computeSignedVolume(statueNorm.geometry.attributes.position.array as Float32Array);
+    expect(statueVol).toBeGreaterThan(10000);
+
+    const statue: SceneModel = {
+      id: 'statue_8color',
+      name: 'boneco_statue',
+      geometry: statueNorm.geometry,
+      position: [0, 0, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      slotIndex: 0,
+      colorBands: [],
+      triangleColorsRgb: new Uint8Array(rgbList),
+      visible: true,
+      dimensions: statueNorm.dimensions,
+      triangleCount: statueNorm.triangleCount,
+    };
+
+    const seg = autoSegmentMesh(statue, {
+      method: 'glb_texture_colors',
+      angleThresholdDeg: 32,
+      targetParts: 8,
+      maxColorsPerPlate: 4,
+    });
+    expect(seg.plateSummary.length).toBeGreaterThanOrEqual(2);
+
+    const parts = extractRegionsToMultipartModels(statue, seg.regions, 'by_plate_group');
+    expect(parts.length).toBeGreaterThanOrEqual(2);
+
+    let sumVol = 0;
+    for (const part of parts) {
+      const pv = computeSignedVolume(part.geometry.attributes.position.array as Float32Array);
+      expect(pv).toBeGreaterThan(0);
+      sumVol += pv;
+      const distinctSlots = new Set(Object.values(part.faceSlotMap ?? {}));
+      expect(distinctSlots.size).toBeLessThanOrEqual(4);
+      expect(part.position[2]).toBe(0);
+      expect(Math.abs(part.position[0]) + part.dimensions[0] / 2).toBeLessThanOrEqual(110);
+      expect(Math.abs(part.position[1]) + part.dimensions[1] / 2).toBeLessThanOrEqual(110);
+    }
+    const volErrPct = (Math.abs(sumVol - statueVol) / statueVol) * 100;
+    console.log(
+      `[BENCH 8] Solid Statue Split: parts=${parts.length}, origVol=${statueVol.toFixed(0)}, sumVol=${sumVol.toFixed(0)} (err=${volErrPct.toFixed(2)}%)`
+    );
+    expect(volErrPct).toBeLessThan(6);
+  });
+
+  test('9. Windows AI batch scripts avoid cmd.exe multi-line paren blocks and cd to script dir', () => {
+    for (const rel of ['ai-segmenter/install_rtx3060.bat', 'ai-segmenter/start_worker.bat']) {
+      const content = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+      expect(content).toContain('cd /d "%~dp0"');
+      // Reject any `if ... (` multi-line block opening that can break cmd.exe parsing on nested ')'
+      expect(/^\s*if\b.*\(\s*$/im.test(content)).toBe(false);
+    }
   });
 });

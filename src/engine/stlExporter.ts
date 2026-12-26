@@ -118,7 +118,7 @@ function clipTriangleByZPlane(
   p1: Pt3,
   p2: Pt3,
   cutZ: number
-): { below: Array<[Pt3, Pt3, Pt3]>; above: Array<[Pt3, Pt3, Pt3]> } {
+): { below: Array<[Pt3, Pt3, Pt3]>; above: Array<[Pt3, Pt3, Pt3]>; capEdge?: [Pt3, Pt3] } {
   const pts: Pt3[] = [p0, p1, p2];
   const eps = 1e-5;
   const dists = pts.map((p) => p[2] - cutZ);
@@ -144,15 +144,281 @@ function clipTriangleByZPlane(
   const quadTri1: [Pt3, Pt3, Pt3] = [i1, vNext, vPrev];
   const quadTri2: [Pt3, Pt3, Pt3] = [i1, vPrev, i2];
 
+  // CCW oriented around the solid interior when viewed from +Z
+  const capEdge: [Pt3, Pt3] = loneIsAbove ? [i1, i2] : [i2, i1];
+
   return loneIsAbove
-    ? { below: [quadTri1, quadTri2], above: [loneTri] }
-    : { below: [loneTri], above: [quadTri1, quadTri2] };
+    ? { below: [quadTri1, quadTri2], above: [loneTri], capEdge }
+    : { below: [loneTri], above: [quadTri1, quadTri2], capEdge };
+}
+
+interface CapSegment {
+  a: [number, number];
+  b: [number, number];
+  rgb?: [number, number, number];
+  slot?: 0 | 1 | 2 | 3;
+}
+
+interface CapTriResult {
+  tri: [Pt3, Pt3, Pt3];
+  rgb?: [number, number, number];
+  slot?: 0 | 1 | 2 | 3;
+}
+
+function pointInPolygon2D(px: number, py: number, poly: Array<[number, number]>): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i][0];
+    const yi = poly[i][1];
+    const xj = poly[j][0];
+    const yj = poly[j][1];
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function signedArea2D(poly: Array<[number, number]>): number {
+  let s = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i];
+    const q = poly[(i + 1) % poly.length];
+    s += p[0] * q[1] - q[0] * p[1];
+  }
+  return s * 0.5;
+}
+
+function capPlanarCutSection(
+  segments: CapSegment[],
+  cutZ: number
+): { topCapTris: CapTriResult[]; bottomCapTris: CapTriResult[] } {
+  const validSegs = segments.filter((s) => Math.hypot(s.b[0] - s.a[0], s.b[1] - s.a[1]) >= 1e-5);
+  if (validSegs.length < 3) return { topCapTris: [], bottomCapTris: [] };
+
+  const qKey = (p: [number, number]): string => `${Math.round(p[0] * 50)}_${Math.round(p[1] * 50)}`;
+  const startBuckets = new Map<string, number[]>();
+  const startPtByKey = new Map<string, [number, number]>();
+  const used = new Uint8Array(validSegs.length);
+
+  for (let i = 0; i < validSegs.length; i++) {
+    const sk = qKey(validSegs[i].a);
+    let list = startBuckets.get(sk);
+    if (!list) {
+      list = [];
+      startBuckets.set(sk, list);
+      startPtByKey.set(sk, validSegs[i].a);
+    }
+    list.push(i);
+  }
+
+  interface RawLoop {
+    pts: Array<[number, number]>;
+    area: number;
+    rgb?: [number, number, number];
+    slot?: 0 | 1 | 2 | 3;
+  }
+  const loops: RawLoop[] = [];
+
+  for (let i = 0; i < validSegs.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const pts: Array<[number, number]> = [validSegs[i].a];
+    const loopSegs: CapSegment[] = [validSegs[i]];
+    const startKey = qKey(validSegs[i].a);
+    let curPt = validSegs[i].b;
+    let curKey = qKey(curPt);
+    let safety = validSegs.length + 4;
+
+    while (curKey !== startKey && safety-- > 0) {
+      pts.push(curPt);
+      const bucket = startBuckets.get(curKey);
+      let nextIdx = -1;
+      if (bucket) {
+        for (const cand of bucket) {
+          if (!used[cand]) {
+            nextIdx = cand;
+            break;
+          }
+        }
+      }
+
+      if (nextIdx === -1) {
+        // Snap open tip to nearest unused segment start within 1.5mm (handles slightly non-manifold GLBs)
+        let bestDist = 1.5;
+        for (const [k, bList] of startBuckets.entries()) {
+          if (k === startKey) {
+            const dStart = Math.hypot(pts[0][0] - curPt[0], pts[0][1] - curPt[1]);
+            if (dStart < bestDist) {
+              bestDist = dStart;
+              nextIdx = -2; // close back to start
+            }
+            continue;
+          }
+          let avail = -1;
+          for (const cand of bList) {
+            if (!used[cand]) {
+              avail = cand;
+              break;
+            }
+          }
+          if (avail === -1) continue;
+          const sp = startPtByKey.get(k);
+          if (!sp) continue;
+          const d = Math.hypot(sp[0] - curPt[0], sp[1] - curPt[1]);
+          if (d < bestDist) {
+            bestDist = d;
+            nextIdx = avail;
+          }
+        }
+        if (nextIdx === -2) {
+          curKey = startKey;
+          break;
+        }
+      }
+
+      if (nextIdx < 0) break;
+      used[nextIdx] = 1;
+      loopSegs.push(validSegs[nextIdx]);
+      curPt = validSegs[nextIdx].b;
+      curKey = qKey(curPt);
+    }
+
+    // Deduplicate near-identical consecutive vertices
+    const cleanPts: Array<[number, number]> = [];
+    for (const p of pts) {
+      const prev = cleanPts[cleanPts.length - 1];
+      if (!prev || Math.hypot(p[0] - prev[0], p[1] - prev[1]) >= 1e-4) {
+        cleanPts.push(p);
+      }
+    }
+    if (cleanPts.length >= 2) {
+      const first = cleanPts[0];
+      const last = cleanPts[cleanPts.length - 1];
+      if (Math.hypot(first[0] - last[0], first[1] - last[1]) < 1e-4) cleanPts.pop();
+    }
+    if (cleanPts.length < 3) continue;
+
+    const area = signedArea2D(cleanPts);
+    if (Math.abs(area) <= 0.05) continue;
+
+    // Majority vote for loop RGB and IFS slot
+    let rgbVote: [number, number, number] | undefined;
+    const rgbCounts = new Map<string, { count: number; rgb: [number, number, number] }>();
+    const slotCounts = [0, 0, 0, 0];
+    let hasSlot = false;
+    for (const seg of loopSegs) {
+      if (seg.rgb) {
+        const rk = `${seg.rgb[0] >> 3}_${seg.rgb[1] >> 3}_${seg.rgb[2] >> 3}`;
+        const existing = rgbCounts.get(rk);
+        if (existing) existing.count++;
+        else rgbCounts.set(rk, { count: 1, rgb: seg.rgb });
+      }
+      if (seg.slot !== undefined) {
+        slotCounts[seg.slot]++;
+        hasSlot = true;
+      }
+    }
+    let bestRgbCount = 0;
+    for (const entry of rgbCounts.values()) {
+      if (entry.count > bestRgbCount) {
+        bestRgbCount = entry.count;
+        rgbVote = entry.rgb;
+      }
+    }
+    let slotVote: 0 | 1 | 2 | 3 | undefined;
+    if (hasSlot) {
+      let bestS = 0;
+      for (let s = 1; s < 4; s++) if (slotCounts[s] > slotCounts[bestS]) bestS = s;
+      slotVote = bestS as 0 | 1 | 2 | 3;
+    }
+
+    loops.push({ pts: cleanPts, area, rgb: rgbVote, slot: slotVote });
+  }
+
+  const outers = loops.filter((l) => l.area > 0).sort((a, b) => a.area - b.area);
+  const holes = loops.filter((l) => l.area < 0);
+  const holesByOuter: RawLoop[][] = outers.map(() => []);
+
+  for (const hole of holes) {
+    const testPt = hole.pts[0];
+    let assigned = -1;
+    for (let oi = 0; oi < outers.length; oi++) {
+      if (pointInPolygon2D(testPt[0], testPt[1], outers[oi].pts)) {
+        assigned = oi;
+        break;
+      }
+    }
+    if (assigned >= 0) {
+      holesByOuter[assigned].push(hole);
+    }
+  }
+
+  const topCapTris: CapTriResult[] = [];
+  const bottomCapTris: CapTriResult[] = [];
+
+  for (let oi = 0; oi < outers.length; oi++) {
+    const outer = outers[oi];
+    const outerHoles = holesByOuter[oi];
+    const contourVec2 = outer.pts.map(([x, y]) => new THREE.Vector2(x, y));
+    const holeVec2s = outerHoles.map((h) => h.pts.map(([x, y]) => new THREE.Vector2(x, y)));
+    const allPts: Array<[number, number]> = [...outer.pts];
+    for (const h of outerHoles) {
+      for (const p of h.pts) allPts.push(p);
+    }
+
+    let faces: number[][] = [];
+    try {
+      faces = THREE.ShapeUtils.triangulateShape(contourVec2, holeVec2s);
+    } catch {
+      continue;
+    }
+
+    for (const f of faces) {
+      let ia = f[0];
+      let ib = f[1];
+      let ic = f[2];
+      const pa = allPts[ia];
+      const pb = allPts[ib];
+      const pc = allPts[ic];
+      if (!pa || !pb || !pc) continue;
+      const cross2d = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+      if (Math.abs(cross2d) < 1e-7) continue;
+      if (cross2d < 0) {
+        const tmp = ib;
+        ib = ic;
+        ic = tmp;
+      }
+      const pA = allPts[ia];
+      const pB = allPts[ib];
+      const pC = allPts[ic];
+      topCapTris.push({
+        tri: [
+          [pA[0], pA[1], cutZ],
+          [pB[0], pB[1], cutZ],
+          [pC[0], pC[1], cutZ],
+        ],
+        rgb: outer.rgb,
+        slot: outer.slot,
+      });
+      bottomCapTris.push({
+        tri: [
+          [pA[0], pA[1], cutZ],
+          [pC[0], pC[1], cutZ],
+          [pB[0], pB[1], cutZ],
+        ],
+        rgb: outer.rgb,
+        slot: outer.slot,
+      });
+    }
+  }
+
+  return { topCapTris, bottomCapTris };
 }
 
 /**
  * Splits a model horizontally at `cutZ` (in model height mm) into two clean planar printable geometries
- * (Bottom & Top), clipping straddling triangles exactly at the cut plane and preserving vertex RGB colors
- * and per-triangle IFS `faceSlotMap` assignments.
+ * (Bottom & Top), clipping straddling triangles at the cut plane, capping the cut cross-section watertight,
+ * and preserving vertex RGB colors and per-triangle IFS `faceSlotMap` assignments.
  */
 export function cutModelAtHeight(
   model: SceneModel,
@@ -170,6 +436,7 @@ export function cutModelAtHeight(
   const topRgb: number[] = [];
   const bottomFaceMap: Record<number, 0 | 1 | 2 | 3> = {};
   const topFaceMap: Record<number, 0 | 1 | 2 | 3> = {};
+  const capSegments: CapSegment[] = [];
   let bottomTriCount = 0;
   let topTriCount = 0;
 
@@ -200,7 +467,7 @@ export function cutModelAtHeight(
     const p0: Pt3 = [posAttr.getX(i0), posAttr.getY(i0), posAttr.getZ(i0)];
     const p1: Pt3 = [posAttr.getX(i0 + 1), posAttr.getY(i0 + 1), posAttr.getZ(i0 + 1)];
     const p2: Pt3 = [posAttr.getX(i0 + 2), posAttr.getY(i0 + 2), posAttr.getZ(i0 + 2)];
-    const { below, above } = clipTriangleByZPlane(p0, p1, p2, localCutZ);
+    const { below, above, capEdge } = clipTriangleByZPlane(p0, p1, p2, localCutZ);
 
     for (const tri of below) {
       pushTri(bottomVerts, bottomRgb, bottomFaceMap, 'bottom', tri, t);
@@ -208,10 +475,47 @@ export function cutModelAtHeight(
     for (const tri of above) {
       pushTri(topVerts, topRgb, topFaceMap, 'top', tri, t);
     }
+    if (capEdge) {
+      const segRgb: [number, number, number] | undefined =
+        origRgb && t * 3 + 2 < origRgb.length
+          ? [origRgb[t * 3], origRgb[t * 3 + 1], origRgb[t * 3 + 2]]
+          : undefined;
+      capSegments.push({
+        a: [capEdge[0][0], capEdge[0][1]],
+        b: [capEdge[1][0], capEdge[1][1]],
+        rgb: segRgb,
+        slot: origFaceMap?.[t],
+      });
+    }
   }
 
   if (bottomVerts.length < 9 || topVerts.length < 9) {
     return null;
+  }
+
+  // Seal both cut faces with oriented watertight caps
+  const { topCapTris, bottomCapTris } = capPlanarCutSection(capSegments, localCutZ);
+  for (const ct of topCapTris) {
+    for (const p of ct.tri) bottomVerts.push(p[0], p[1], p[2]);
+    const dstIdx = bottomTriCount++;
+    if (origRgb) {
+      const rgb = ct.rgb ?? [180, 180, 180];
+      bottomRgb.push(rgb[0], rgb[1], rgb[2]);
+    }
+    if (origFaceMap) {
+      bottomFaceMap[dstIdx] = ct.slot ?? 0;
+    }
+  }
+  for (const ct of bottomCapTris) {
+    for (const p of ct.tri) topVerts.push(p[0], p[1], p[2]);
+    const dstIdx = topTriCount++;
+    if (origRgb) {
+      const rgb = ct.rgb ?? [180, 180, 180];
+      topRgb.push(rgb[0], rgb[1], rgb[2]);
+    }
+    if (origFaceMap) {
+      topFaceMap[dstIdx] = ct.slot ?? 0;
+    }
   }
 
   const rawBottom = new THREE.BufferGeometry();
