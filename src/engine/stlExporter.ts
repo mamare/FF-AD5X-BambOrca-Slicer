@@ -2,6 +2,15 @@ import * as THREE from 'three';
 import { AD5X_SPECS } from '../data/ad5xPresets';
 import type { SceneModel } from '../types/slicer';
 import { normalizeToPrinterZUp } from './meshLoader';
+import {
+  type ConnectorOptions,
+  type ConnectorShape,
+  buildConnectorRing2D,
+  buildDownwardSocketTriangles,
+  buildOpenBasePegTriangles,
+  buildUpwardSocketTriangles,
+  createPrintableDowelPinModel,
+} from './meshSolidifier';
 
 /**
  * Exports all visible SceneModels (with position, rotation, scale applied in bed coordinates)
@@ -188,12 +197,483 @@ function signedArea2D(poly: Array<[number, number]>): number {
   return s * 0.5;
 }
 
+interface CutConnectorPlacement {
+  outerIdx: number;
+  cx: number;
+  cy: number;
+  pegRadiusLocal: number;
+  holeRadiusLocal: number;
+  depthBelowLocal: number;
+  depthAboveLocal: number;
+  diameterMm: number;
+  depthMm: number;
+  toleranceMm: number;
+  shape: ConnectorShape;
+}
+
+interface RawCapLoop {
+  pts: Array<[number, number]>;
+  area: number;
+  rgb?: [number, number, number];
+  slot?: 0 | 1 | 2 | 3;
+}
+
+function distToPolygonEdges2D(px: number, py: number, poly: Array<[number, number]>): number {
+  let best = Infinity;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const vx = b[0] - a[0];
+    const vy = b[1] - a[1];
+    const len2 = vx * vx + vy * vy;
+    const t = len2 > 1e-12 ? Math.max(0, Math.min(1, ((px - a[0]) * vx + (py - a[1]) * vy) / len2)) : 0;
+    const d = Math.hypot(px - (a[0] + vx * t), py - (a[1] + vy * t));
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function distToOuterAndHoles2D(
+  px: number,
+  py: number,
+  outer: Array<[number, number]>,
+  holes: Array<Array<[number, number]>>
+): number {
+  let best = distToPolygonEdges2D(px, py, outer);
+  for (const h of holes) {
+    const d = distToPolygonEdges2D(px, py, h);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+/**
+ * Casts vertical rays straight down (-Z) and up (+Z) from `(x, y, cutZ)` against the model triangles
+ * (fast XY bbox pre-filter) to measure exact solid wall clearance above and below a horizontal cut plane.
+ */
+export function measureVerticalClearance(
+  positions: Float32Array,
+  x: number,
+  y: number,
+  cutZ: number
+): { belowMm: number; aboveMm: number } {
+  const triCount = Math.floor(positions.length / 9);
+  let bestBelow = Infinity;
+  let bestAbove = Infinity;
+  const eps = 1e-5;
+
+  for (let t = 0; t < triCount; t++) {
+    const b = t * 9;
+    const x0 = positions[b];
+    const y0 = positions[b + 1];
+    const x1 = positions[b + 3];
+    const y1 = positions[b + 4];
+    const x2 = positions[b + 6];
+    const y2 = positions[b + 7];
+
+    const minX = x0 < x1 ? (x0 < x2 ? x0 : x2) : x1 < x2 ? x1 : x2;
+    if (x < minX - eps) continue;
+    const maxX = x0 > x1 ? (x0 > x2 ? x0 : x2) : x1 > x2 ? x1 : x2;
+    if (x > maxX + eps) continue;
+    const minY = y0 < y1 ? (y0 < y2 ? y0 : y2) : y1 < y2 ? y1 : y2;
+    if (y < minY - eps) continue;
+    const maxY = y0 > y1 ? (y0 > y2 ? y0 : y2) : y1 > y2 ? y1 : y2;
+    if (y > maxY + eps) continue;
+
+    // 2D barycentric coordinates
+    const v0x = x2 - x0;
+    const v0y = y2 - y0;
+    const v1x = x1 - x0;
+    const v1y = y1 - y0;
+    const v2x = x - x0;
+    const v2y = y - y0;
+
+    const dot00 = v0x * v0x + v0y * v0y;
+    const dot01 = v0x * v1x + v0y * v1y;
+    const dot02 = v0x * v2x + v0y * v2y;
+    const dot11 = v1x * v1x + v1y * v1y;
+    const dot12 = v1x * v2x + v1y * v2y;
+    const denom = dot00 * dot11 - dot01 * dot01;
+    if (Math.abs(denom) < 1e-10) continue;
+
+    const invDenom = 1 / denom;
+    const u = (dot11 * dot02 - dot01 * dot12) * invDenom;
+    const v = (dot00 * dot12 - dot01 * dot02) * invDenom;
+    if (u < -1e-4 || v < -1e-4 || u + v > 1 + 1e-4) continue;
+
+    const z0 = positions[b + 2];
+    const z1 = positions[b + 5];
+    const z2 = positions[b + 8];
+    const zHit = z0 + (z2 - z0) * u + (z1 - z0) * v;
+    const dz = zHit - cutZ;
+    if (dz < -0.15) {
+      const dist = -dz;
+      if (dist < bestBelow) bestBelow = dist;
+    } else if (dz > 0.15) {
+      if (dz < bestAbove) bestAbove = dz;
+    }
+  }
+
+  return {
+    belowMm: Number.isFinite(bestBelow) ? bestBelow : 0,
+    aboveMm: Number.isFinite(bestAbove) ? bestAbove : 0,
+  };
+}
+
+function selectCutConnectorPlacements(
+  outers: RawCapLoop[],
+  holesByOuter: RawCapLoop[][],
+  positions: Float32Array,
+  cutZ: number,
+  options: ConnectorOptions,
+  scale: [number, number, number]
+): CutConnectorPlacement[] {
+  if (!options.enabled || outers.length === 0) return [];
+
+  const sx = Math.max(0.01, Math.abs(scale[0]));
+  const sy = Math.max(0.01, Math.abs(scale[1]));
+  const sz = Math.max(0.01, Math.abs(scale[2]));
+  const avgXY = (sx + sy) * 0.5;
+
+  const reqDiamMm = Math.max(1.8, options.diameterMm);
+  const reqDepthMm = Math.max(1.2, options.depthMm);
+  const tolMm = Math.max(0, options.toleranceMm);
+  const minWallXYMm = 0.8;
+  const minWallZMm = 1.0;
+  const minRadiusMm = 0.8;
+  const minDepthMm = 1.0;
+
+  const reqPegRLocal = (reqDiamMm * 0.5) / avgXY;
+  const tolLocal = tolMm / avgXY;
+  const minWallXYLocal = minWallXYMm / avgXY;
+  const minRadiusLocal = minRadiusMm / avgXY;
+  const reqDepthLocal = reqDepthMm / sz;
+  const minWallZLocal = minWallZMm / sz;
+  const minDepthLocal = minDepthMm / sz;
+
+  const findEnclosingOuter = (px: number, py: number): number => {
+    for (let oi = 0; oi < outers.length; oi++) {
+      if (!pointInPolygon2D(px, py, outers[oi].pts)) continue;
+      let insideHole = false;
+      for (const h of holesByOuter[oi]) {
+        if (pointInPolygon2D(px, py, h.pts)) {
+          insideHole = true;
+          break;
+        }
+      }
+      if (!insideHole) return oi;
+    }
+    return -1;
+  };
+
+  const evaluateCandidate = (cx: number, cy: number, outerIdx: number): CutConnectorPlacement | null => {
+    const outer = outers[outerIdx];
+    const holes = holesByOuter[outerIdx].map((h) => h.pts);
+    const edgeDist = distToOuterAndHoles2D(cx, cy, outer.pts, holes);
+    const maxHoleR = edgeDist - minWallXYLocal;
+    const effHoleR = Math.min(reqPegRLocal + tolLocal, maxHoleR);
+    const effPegR = effHoleR - tolLocal;
+    if (effPegR < minRadiusLocal || effHoleR < minRadiusLocal) return null;
+
+    const clearance = measureVerticalClearance(positions, cx, cy, cutZ);
+    const effBelow = Math.min(reqDepthLocal, Math.max(0, clearance.belowMm - minWallZLocal));
+    const effAbove = Math.min(reqDepthLocal, Math.max(0, clearance.aboveMm - minWallZLocal));
+    if (effBelow < minDepthLocal || effAbove < minDepthLocal) return null;
+
+    // Equalize socket/peg depth safely so both pieces stay intact
+    const effDepthLocal = Math.min(effBelow, effAbove);
+
+    return {
+      outerIdx,
+      cx: Math.fround(cx),
+      cy: Math.fround(cy),
+      pegRadiusLocal: effPegR,
+      holeRadiusLocal: effHoleR,
+      depthBelowLocal: effDepthLocal,
+      depthAboveLocal: effDepthLocal,
+      diameterMm: Number((effPegR * 2 * avgXY).toFixed(2)),
+      depthMm: Number((effDepthLocal * sz).toFixed(2)),
+      toleranceMm: tolMm,
+      shape: options.shape,
+    };
+  };
+
+  const placed: CutConnectorPlacement[] = [];
+
+  // 1) Custom user-placed points on the cut plane
+  if (options.customPoints && options.customPoints.length > 0) {
+    for (const [px, py] of options.customPoints) {
+      const oi = findEnclosingOuter(px, py);
+      if (oi < 0) continue;
+      const cand = evaluateCandidate(px, py, oi);
+      if (!cand) continue;
+      const minSep = cand.holeRadiusLocal * 2 + 1.2 / avgXY;
+      if (placed.some((p) => p.outerIdx === oi && Math.hypot(p.cx - cand.cx, p.cy - cand.cy) < minSep)) {
+        continue;
+      }
+      placed.push(cand);
+    }
+    return placed;
+  }
+
+  // 2) Automatic placement maximizing wall margin and mutual separation
+  const targetCount = Math.max(1, Math.min(8, Math.round(options.countPerCut || 2)));
+  const candidates: Array<{ placement: CutConnectorPlacement; margin: number }> = [];
+
+  for (let oi = 0; oi < outers.length; oi++) {
+    const pts = outers[oi].pts;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of pts) {
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
+    }
+    const w = maxX - minX;
+    const h = maxY - minY;
+    if (w < minRadiusLocal * 4 || h < minRadiusLocal * 4) continue;
+
+    // Sample interior 9x9 grid plus bbox center
+    const gridN = 9;
+    const seenPts: Array<[number, number]> = [[(minX + maxX) * 0.5, (minY + maxY) * 0.5]];
+    for (let gx = 1; gx < gridN; gx++) {
+      for (let gy = 1; gy < gridN; gy++) {
+        seenPts.push([minX + (w * gx) / gridN, minY + (h * gy) / gridN]);
+      }
+    }
+
+    const holes = holesByOuter[oi].map((hl) => hl.pts);
+    for (const [cx, cy] of seenPts) {
+      if (findEnclosingOuter(cx, cy) !== oi) continue;
+      const edgeDist = distToOuterAndHoles2D(cx, cy, pts, holes);
+      if (edgeDist < minRadiusLocal + minWallXYLocal + tolLocal) continue;
+      const cand = evaluateCandidate(cx, cy, oi);
+      if (!cand) continue;
+      candidates.push({ placement: cand, margin: edgeDist });
+    }
+  }
+
+  if (candidates.length === 0) return [];
+
+  // Pick first candidate with best wall margin (and full requested diameter if available)
+  candidates.sort((a, b) => {
+    const fullA = a.placement.pegRadiusLocal >= reqPegRLocal - 1e-3 ? 1 : 0;
+    const fullB = b.placement.pegRadiusLocal >= reqPegRLocal - 1e-3 ? 1 : 0;
+    if (fullA !== fullB) return fullB - fullA;
+    return b.margin - a.margin;
+  });
+
+  if (targetCount === 1) {
+    return [candidates[0].placement];
+  }
+
+  // Greedy farthest-point sampling weighted by wall clearance
+  placed.push(candidates[0].placement);
+  while (placed.length < targetCount) {
+    let bestScore = -1;
+    let bestIdx = -1;
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
+      let minDist = Infinity;
+      let tooClose = false;
+      for (const p of placed) {
+        const d = Math.hypot(p.cx - c.placement.cx, p.cy - c.placement.cy);
+        const minSep = p.holeRadiusLocal + c.placement.holeRadiusLocal + 1.4 / avgXY;
+        if (p.outerIdx === c.placement.outerIdx && d < minSep) {
+          tooClose = true;
+          break;
+        }
+        if (d < minDist) minDist = d;
+      }
+      if (tooClose) continue;
+      const score = minDist * 0.7 + c.margin * 0.8 + (c.placement.pegRadiusLocal >= reqPegRLocal - 1e-3 ? 5 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) break;
+    placed.push(candidates[bestIdx].placement);
+  }
+
+  return placed;
+}
+
+function triangulateCapWithHoles(
+  outer: RawCapLoop,
+  baseHoles: RawCapLoop[],
+  connectorRingsCCW: Array<Array<[number, number]>>,
+  cutZ: number,
+  flipForBottomCap: boolean
+): CapTriResult[] {
+  const contourVec2 = outer.pts.map(([x, y]) => new THREE.Vector2(Math.fround(x), Math.fround(y)));
+  const allPts: Array<[number, number]> = outer.pts.map(([x, y]) => [Math.fround(x), Math.fround(y)]);
+  const holeVec2s: THREE.Vector2[][] = [];
+
+  for (const h of baseHoles) {
+    const hPts: Array<[number, number]> = h.pts.map(([x, y]) => [Math.fround(x), Math.fround(y)]);
+    holeVec2s.push(hPts.map(([x, y]) => new THREE.Vector2(x, y)));
+    for (const p of hPts) allPts.push(p);
+  }
+
+  // Connector holes must wind CW inside CCW outer contour (reverse of CCW ring)
+  for (const ringCCW of connectorRingsCCW) {
+    const cwVecs: THREE.Vector2[] = [];
+    for (let k = ringCCW.length - 1; k >= 0; k--) {
+      const p: [number, number] = [Math.fround(ringCCW[k][0]), Math.fround(ringCCW[k][1])];
+      cwVecs.push(new THREE.Vector2(p[0], p[1]));
+      allPts.push(p);
+    }
+    holeVec2s.push(cwVecs);
+  }
+
+  let faces: number[][] = [];
+  try {
+    faces = THREE.ShapeUtils.triangulateShape(contourVec2, holeVec2s);
+  } catch {
+    return [];
+  }
+
+  let tris: Array<[number, number, number]> = [];
+  for (const f of faces) {
+    let ia = f[0];
+    let ib = f[1];
+    let ic = f[2];
+    const pa = allPts[ia];
+    const pb = allPts[ib];
+    const pc = allPts[ic];
+    if (!pa || !pb || !pc || ia === ib || ib === ic || ic === ia) continue;
+    const cross2d = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
+    if (Math.abs(cross2d) < 1e-7) continue;
+    if (cross2d < 0) {
+      const tmp = ib;
+      ib = ic;
+      ic = tmp;
+    }
+    tris.push([ia, ib, ic]);
+  }
+
+  // Earcut may simplify collinear points on outer/hole loops (e.g., BoxGeometry midpoints or aligned square holes),
+  // leaving T-junctions against side walls or adjacent hole rims. Fast-path in O(F) when all boundary edges match.
+  if (holeVec2s.length > 0 && tris.length > 0) {
+    const dirEdgeSet = new Set<string>();
+    for (const [ia, ib, ic] of tris) {
+      dirEdgeSet.add(`${ia}_${ib}`);
+      dirEdgeSet.add(`${ib}_${ic}`);
+      dirEdgeSet.add(`${ic}_${ia}`);
+    }
+
+    const reqVertices = new Set<number>();
+    const addLoopReqs = (start: number, len: number) => {
+      for (let i = 0; i < len; i++) {
+        const a = start + i;
+        const b = start + ((i + 1) % len);
+        if (!dirEdgeSet.has(`${a}_${b}`)) {
+          reqVertices.add(a);
+          reqVertices.add(b);
+        }
+      }
+    };
+    let cursor = 0;
+    addLoopReqs(cursor, outer.pts.length);
+    cursor += outer.pts.length;
+    for (const h of baseHoles) {
+      addLoopReqs(cursor, h.pts.length);
+      cursor += h.pts.length;
+    }
+    for (const ringCCW of connectorRingsCCW) {
+      addLoopReqs(cursor, ringCCW.length);
+      cursor += ringCCW.length;
+    }
+
+    if (reqVertices.size > 0) {
+      const eps = 1e-4;
+      for (const m of reqVertices) {
+        const pm = allPts[m];
+        if (!pm) continue;
+        const nextTris: Array<[number, number, number]> = [];
+        for (const tri of tris) {
+          let splitEdge = -1;
+          for (let e = 0; e < 3; e++) {
+            const u = tri[e];
+            const w = tri[(e + 1) % 3];
+            if (u === m || w === m) continue;
+            const pu = allPts[u];
+            const pw = allPts[w];
+            const minX = Math.min(pu[0], pw[0]) - eps;
+            const maxX = Math.max(pu[0], pw[0]) + eps;
+            const minY = Math.min(pu[1], pw[1]) - eps;
+            const maxY = Math.max(pu[1], pw[1]) + eps;
+            if (pm[0] < minX || pm[0] > maxX || pm[1] < minY || pm[1] > maxY) continue;
+            const vx = pw[0] - pu[0];
+            const vy = pw[1] - pu[1];
+            const len2 = vx * vx + vy * vy;
+            if (len2 < 1e-10) continue;
+            const t = ((pm[0] - pu[0]) * vx + (pm[1] - pu[1]) * vy) / len2;
+            if (t <= 1e-4 || t >= 1 - 1e-4) continue;
+            const dist = Math.hypot(pm[0] - (pu[0] + vx * t), pm[1] - (pu[1] + vy * t));
+            if (dist < eps) {
+              splitEdge = e;
+              break;
+            }
+          }
+          if (splitEdge >= 0) {
+            const u = tri[splitEdge];
+            const w = tri[(splitEdge + 1) % 3];
+            const opp = tri[(splitEdge + 2) % 3];
+            nextTris.push([u, m, opp], [m, w, opp]);
+          } else {
+            nextTris.push(tri);
+          }
+        }
+        tris = nextTris;
+      }
+    }
+  }
+
+  const out: CapTriResult[] = [];
+  const zF = Math.fround(cutZ);
+  for (const [ia, ib, ic] of tris) {
+    const pA = allPts[ia];
+    const pB = allPts[ib];
+    const pC = allPts[ic];
+    out.push({
+      tri: flipForBottomCap
+        ? [
+            [pA[0], pA[1], zF],
+            [pC[0], pC[1], zF],
+            [pB[0], pB[1], zF],
+          ]
+        : [
+            [pA[0], pA[1], zF],
+            [pB[0], pB[1], zF],
+            [pC[0], pC[1], zF],
+          ],
+      rgb: outer.rgb,
+      slot: outer.slot,
+    });
+  }
+  return out;
+}
+
 function capPlanarCutSection(
   segments: CapSegment[],
-  cutZ: number
-): { topCapTris: CapTriResult[]; bottomCapTris: CapTriResult[] } {
+  cutZ: number,
+  connectorContext?: {
+    positions: Float32Array;
+    options: ConnectorOptions;
+    scale: [number, number, number];
+  }
+): {
+  topCapTris: CapTriResult[];
+  bottomCapTris: CapTriResult[];
+  placements: CutConnectorPlacement[];
+} {
   const validSegs = segments.filter((s) => Math.hypot(s.b[0] - s.a[0], s.b[1] - s.a[1]) >= 1e-5);
-  if (validSegs.length < 3) return { topCapTris: [], bottomCapTris: [] };
+  if (validSegs.length < 3) return { topCapTris: [], bottomCapTris: [], placements: [] };
 
   const qKey = (p: [number, number]): string => `${Math.round(p[0] * 50)}_${Math.round(p[1] * 50)}`;
   const startBuckets = new Map<string, number[]>();
@@ -211,13 +691,7 @@ function capPlanarCutSection(
     list.push(i);
   }
 
-  interface RawLoop {
-    pts: Array<[number, number]>;
-    area: number;
-    rgb?: [number, number, number];
-    slot?: 0 | 1 | 2 | 3;
-  }
-  const loops: RawLoop[] = [];
+  const loops: RawCapLoop[] = [];
 
   for (let i = 0; i < validSegs.length; i++) {
     if (used[i]) continue;
@@ -337,7 +811,7 @@ function capPlanarCutSection(
 
   const outers = loops.filter((l) => l.area > 0).sort((a, b) => a.area - b.area);
   const holes = loops.filter((l) => l.area < 0);
-  const holesByOuter: RawLoop[][] = outers.map(() => []);
+  const holesByOuter: RawCapLoop[][] = outers.map(() => []);
 
   for (const hole of holes) {
     const testPt = hole.pts[0];
@@ -353,77 +827,115 @@ function capPlanarCutSection(
     }
   }
 
+  const placements =
+    connectorContext?.options.enabled
+      ? selectCutConnectorPlacements(
+          outers,
+          holesByOuter,
+          connectorContext.positions,
+          cutZ,
+          connectorContext.options,
+          connectorContext.scale
+        )
+      : [];
+
+  const placementsByOuter: CutConnectorPlacement[][] = outers.map(() => []);
+  for (const pl of placements) {
+    placementsByOuter[pl.outerIdx].push(pl);
+  }
+
   const topCapTris: CapTriResult[] = [];
   const bottomCapTris: CapTriResult[] = [];
+  const connKind = connectorContext?.options.kind ?? 'dowel';
 
   for (let oi = 0; oi < outers.length; oi++) {
     const outer = outers[oi];
     const outerHoles = holesByOuter[oi];
-    const contourVec2 = outer.pts.map(([x, y]) => new THREE.Vector2(x, y));
-    const holeVec2s = outerHoles.map((h) => h.pts.map(([x, y]) => new THREE.Vector2(x, y)));
-    const allPts: Array<[number, number]> = [...outer.pts];
-    for (const h of outerHoles) {
-      for (const p of h.pts) allPts.push(p);
-    }
+    const outerPlacements = placementsByOuter[oi];
 
-    let faces: number[][] = [];
-    try {
-      faces = THREE.ShapeUtils.triangulateShape(contourVec2, holeVec2s);
-    } catch {
+    if (outerPlacements.length === 0) {
+      // Exact default path (single triangulation mirrored for bottom & top caps)
+      const baseTop = triangulateCapWithHoles(outer, outerHoles, [], cutZ, false);
+      const baseBot = triangulateCapWithHoles(outer, outerHoles, [], cutZ, true);
+      topCapTris.push(...baseTop);
+      bottomCapTris.push(...baseBot);
       continue;
     }
 
-    for (const f of faces) {
-      let ia = f[0];
-      let ib = f[1];
-      let ic = f[2];
-      const pa = allPts[ia];
-      const pb = allPts[ib];
-      const pc = allPts[ic];
-      if (!pa || !pb || !pc) continue;
-      const cross2d = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]);
-      if (Math.abs(cross2d) < 1e-7) continue;
-      if (cross2d < 0) {
-        const tmp = ib;
-        ib = ic;
-        ic = tmp;
+    if (connKind === 'plug') {
+      // Separate radii: Base has smaller peg radius (`rPeg`), Top has larger socket radius (`rHole = rPeg + tol`)
+      const pegRings = outerPlacements.map((p) => buildConnectorRing2D(p.cx, p.cy, p.pegRadiusLocal, p.shape));
+      const holeRings = outerPlacements.map((p) => buildConnectorRing2D(p.cx, p.cy, p.holeRadiusLocal, p.shape));
+
+      const baseCap = triangulateCapWithHoles(outer, outerHoles, pegRings, cutZ, false);
+      const topCap = triangulateCapWithHoles(outer, outerHoles, holeRings, cutZ, true);
+
+      if (baseCap.length === 0 || topCap.length === 0) {
+        // Safe fallback: cap solid if polygon hole triangulation fails
+        topCapTris.push(...triangulateCapWithHoles(outer, outerHoles, [], cutZ, false));
+        bottomCapTris.push(...triangulateCapWithHoles(outer, outerHoles, [], cutZ, true));
+        continue;
       }
-      const pA = allPts[ia];
-      const pB = allPts[ib];
-      const pC = allPts[ic];
-      topCapTris.push({
-        tri: [
-          [pA[0], pA[1], cutZ],
-          [pB[0], pB[1], cutZ],
-          [pC[0], pC[1], cutZ],
-        ],
-        rgb: outer.rgb,
-        slot: outer.slot,
-      });
-      bottomCapTris.push({
-        tri: [
-          [pA[0], pA[1], cutZ],
-          [pC[0], pC[1], cutZ],
-          [pB[0], pB[1], cutZ],
-        ],
-        rgb: outer.rgb,
-        slot: outer.slot,
-      });
+
+      topCapTris.push(...baseCap);
+      bottomCapTris.push(...topCap);
+
+      for (const p of outerPlacements) {
+        const pegH = Math.max(
+          0.8,
+          p.depthAboveLocal - Math.max(0.15, p.toleranceMm) / Math.max(0.01, Math.abs(connectorContext?.scale[2] ?? 1))
+        );
+        const pegTris = buildOpenBasePegTriangles(p.cx, p.cy, cutZ, pegH, p.pegRadiusLocal, p.shape);
+        for (const tri of pegTris) {
+          topCapTris.push({ tri, rgb: outer.rgb, slot: outer.slot });
+        }
+        const sockTris = buildUpwardSocketTriangles(p.cx, p.cy, cutZ, p.depthAboveLocal, p.holeRadiusLocal, p.shape);
+        for (const tri of sockTris) {
+          bottomCapTris.push({ tri, rgb: outer.rgb, slot: outer.slot });
+        }
+      }
+    } else {
+      // Dowel mode: both Base and Top get watertight socket holes (`rHole = rPeg + tol`)
+      const holeRings = outerPlacements.map((p) => buildConnectorRing2D(p.cx, p.cy, p.holeRadiusLocal, p.shape));
+      const baseCap = triangulateCapWithHoles(outer, outerHoles, holeRings, cutZ, false);
+      const topCap = triangulateCapWithHoles(outer, outerHoles, holeRings, cutZ, true);
+
+      if (baseCap.length === 0 || topCap.length === 0) {
+        topCapTris.push(...triangulateCapWithHoles(outer, outerHoles, [], cutZ, false));
+        bottomCapTris.push(...triangulateCapWithHoles(outer, outerHoles, [], cutZ, true));
+        continue;
+      }
+
+      topCapTris.push(...baseCap);
+      bottomCapTris.push(...topCap);
+
+      for (const p of outerPlacements) {
+        const downTris = buildDownwardSocketTriangles(p.cx, p.cy, cutZ, p.depthBelowLocal, p.holeRadiusLocal, p.shape);
+        for (const tri of downTris) {
+          topCapTris.push({ tri, rgb: outer.rgb, slot: outer.slot });
+        }
+        const upTris = buildUpwardSocketTriangles(p.cx, p.cy, cutZ, p.depthAboveLocal, p.holeRadiusLocal, p.shape);
+        for (const tri of upTris) {
+          bottomCapTris.push({ tri, rgb: outer.rgb, slot: outer.slot });
+        }
+      }
     }
   }
 
-  return { topCapTris, bottomCapTris };
+  return { topCapTris, bottomCapTris, placements };
 }
 
 /**
  * Splits a model horizontally at `cutZ` (in model height mm) into two clean planar printable geometries
  * (Bottom & Top), clipping straddling triangles at the cut plane, capping the cut cross-section watertight,
+ * optionally carving watertight dowel sockets or plug pegs (with safe thin-wall clamping),
  * and preserving vertex RGB colors and per-triangle IFS `faceSlotMap` assignments.
  */
 export function cutModelAtHeight(
   model: SceneModel,
-  cutZ: number
-): { bottom: SceneModel; top: SceneModel } | null {
+  cutZ: number,
+  connectorOptions?: ConnectorOptions
+): { bottom: SceneModel; top: SceneModel; connectors: SceneModel[]; connectorCount: number } | null {
   const posAttr = model.geometry.attributes.position;
   const count = posAttr.count;
   const triCount = Math.floor(count / 3);
@@ -440,7 +952,7 @@ export function cutModelAtHeight(
   let bottomTriCount = 0;
   let topTriCount = 0;
 
-  const localCutZ = cutZ / Math.max(0.01, model.scale[2]);
+  const localCutZ = Math.fround(cutZ / Math.max(0.01, model.scale[2]));
 
   const pushTri = (
     targetVerts: number[],
@@ -451,7 +963,7 @@ export function cutModelAtHeight(
     srcTri: number
   ) => {
     for (const p of tri) {
-      targetVerts.push(p[0], p[1], p[2]);
+      targetVerts.push(Math.fround(p[0]), Math.fround(p[1]), Math.fround(p[2]));
     }
     const dstIdx = triIdxRef === 'bottom' ? bottomTriCount++ : topTriCount++;
     if (origRgb && srcTri * 3 + 2 < origRgb.length) {
@@ -493,10 +1005,23 @@ export function cutModelAtHeight(
     return null;
   }
 
-  // Seal both cut faces with oriented watertight caps
-  const { topCapTris, bottomCapTris } = capPlanarCutSection(capSegments, localCutZ);
+  // Seal both cut faces with oriented watertight caps (+ optional connectors)
+  const connectorContext =
+    connectorOptions?.enabled
+      ? {
+          positions: posAttr.array as Float32Array,
+          options: connectorOptions,
+          scale: model.scale,
+        }
+      : undefined;
+
+  const { topCapTris, bottomCapTris, placements } = capPlanarCutSection(
+    capSegments,
+    localCutZ,
+    connectorContext
+  );
   for (const ct of topCapTris) {
-    for (const p of ct.tri) bottomVerts.push(p[0], p[1], p[2]);
+    for (const p of ct.tri) bottomVerts.push(Math.fround(p[0]), Math.fround(p[1]), Math.fround(p[2]));
     const dstIdx = bottomTriCount++;
     if (origRgb) {
       const rgb = ct.rgb ?? [180, 180, 180];
@@ -507,7 +1032,7 @@ export function cutModelAtHeight(
     }
   }
   for (const ct of bottomCapTris) {
-    for (const p of ct.tri) topVerts.push(p[0], p[1], p[2]);
+    for (const p of ct.tri) topVerts.push(Math.fround(p[0]), Math.fround(p[1]), Math.fround(p[2]));
     const dstIdx = topTriCount++;
     if (origRgb) {
       const rgb = ct.rgb ?? [180, 180, 180];
@@ -559,7 +1084,26 @@ export function cutModelAtHeight(
     segmentedRegions: undefined,
   };
 
-  return { bottom, top };
+  // Emit standalone horizontal printable dowel pins when kind === 'dowel'
+  const connectors: SceneModel[] = [];
+  if (connectorOptions?.enabled && connectorOptions.kind === 'dowel' && placements.length > 0) {
+    for (let i = 0; i < placements.length; i++) {
+      const p = placements[i];
+      connectors.push(
+        createPrintableDowelPinModel({
+          shape: p.shape,
+          diameterMm: p.diameterMm,
+          depthMm: p.depthMm,
+          toleranceMm: p.toleranceMm,
+          name: `${model.name} — Cavilha ${i + 1} (${p.shape === 'hex' ? 'Hex' : p.shape === 'square' ? 'Quad' : 'Cil'})`,
+          plateGroup: model.plateGroup ?? 1,
+          slotIndex: model.slotIndex,
+        })
+      );
+    }
+  }
+
+  return { bottom, top, connectors, connectorCount: placements.length };
 }
 
 /**

@@ -15,6 +15,13 @@ import {
   paintSmartCreaseFill,
   projectReferenceImageColors,
 } from '../src/engine/meshSegmenter';
+import {
+  addSurfacePegToModel,
+  createPrintableDowelPinModel,
+  inspectMeshOpenEdges,
+  solidifyOpenShell,
+  solidifySceneModel,
+} from '../src/engine/meshSolidifier';
 import { evaluatePrintabilityGuard } from '../src/engine/printabilityGuard';
 import { slicePlate } from '../src/engine/slicerEngine';
 import { cutModelAtHeight } from '../src/engine/stlExporter';
@@ -752,5 +759,366 @@ describe('Segmentation (>= 80%) & AD5X Printability Guard (>= 96%) Benchmarks', 
     expect(serverPy).toContain('p3sam_dir / "demo"');
     expect(serverPy).toContain('connected_components');
     expect(serverPy).toContain('chosen = "sam2_multiview"');
+  });
+
+  test('10. solidifyOpenShell closes open shell, removes dust fragments, and leaves closed solids intact', () => {
+    // Open cylinder shell (no top or bottom caps)
+    const segs = 16;
+    const radius = 12;
+    const height = 24;
+    const verts: number[] = [];
+    const rgb: number[] = [];
+    const pushTri = (
+      a: [number, number, number],
+      b: [number, number, number],
+      c: [number, number, number],
+      col: [number, number, number]
+    ) => {
+      verts.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+      rgb.push(col[0], col[1], col[2]);
+    };
+
+    for (let i = 0; i < segs; i++) {
+      const j = (i + 1) % segs;
+      const a0 = (i / segs) * Math.PI * 2;
+      const a1 = (j / segs) * Math.PI * 2;
+      const p00: [number, number, number] = [Math.cos(a0) * radius, Math.sin(a0) * radius, 0];
+      const p10: [number, number, number] = [Math.cos(a1) * radius, Math.sin(a1) * radius, 0];
+      const p11: [number, number, number] = [Math.cos(a1) * radius, Math.sin(a1) * radius, height];
+      const p01: [number, number, number] = [Math.cos(a0) * radius, Math.sin(a0) * radius, height];
+      pushTri(p00, p10, p11, [200, 60, 60]);
+      pushTri(p00, p11, p01, [200, 60, 60]);
+    }
+
+    // Add 2 floating tiny dust fragments at Z = 40mm
+    const addDustTri = (ox: number, oy: number, oz: number) => {
+      pushTri([ox, oy, oz], [ox + 0.4, oy, oz], [ox, oy + 0.4, oz], [50, 50, 50]);
+    };
+    addDustTri(18, 0, 40);
+    addDustTri(-18, 0, 40);
+
+    const openPos = new Float32Array(verts);
+    const openRgb = new Uint8Array(rgb);
+    const before = inspectMeshOpenEdges(openPos);
+    expect(before.openEdgeCount).toBeGreaterThan(0);
+
+    const res = solidifyOpenShell(
+      openPos,
+      { enabled: true, mode: 'auto', wallThicknessMm: 2.0, groundDisconnectedComponents: true },
+      { triangleColorsRgb: openRgb }
+    );
+    expect(res.wasOpenShell).toBe(true);
+    expect(res.openEdgesBefore).toBeGreaterThan(0);
+    expect(res.openEdgesAfter).toBe(0);
+    expect(res.discardedComponents).toBeGreaterThanOrEqual(2);
+    expect(res.keptComponents).toBe(1);
+    expect(computeSignedVolume(res.positions)).toBeGreaterThan(0);
+    expect(res.triangleColorsRgb?.length).toBe(res.triangleCount * 3);
+
+    // Closed solid box should remain untouched
+    const boxRaw = new THREE.BoxGeometry(20, 20, 20);
+    const boxNorm = normalizeToPrinterZUp(boxRaw);
+    boxRaw.dispose();
+    const boxModel: SceneModel = {
+      id: 'solid_box_check',
+      name: 'solid_box',
+      geometry: boxNorm.geometry,
+      position: [0, 0, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      slotIndex: 0,
+      colorBands: [],
+      visible: true,
+      dimensions: boxNorm.dimensions,
+      triangleCount: boxNorm.triangleCount,
+    };
+    const solidCheck = solidifySceneModel(boxModel, { enabled: true });
+    expect(solidCheck.result.strategyUsed).toBe('already_solid');
+    expect(solidCheck.result.wasOpenShell).toBe(false);
+    expect(solidCheck.result.openEdgesAfter).toBe(0);
+    expect(solidCheck.model.triangleCount).toBe(boxModel.triangleCount);
+  });
+
+  test('11. extractRegionsToMultipartModels by_region produces watertight grounded solids and deduplicated dowels', () => {
+    const radialSegs = 20;
+    const rings: Array<{ z: number; rx: number; ry: number; rgb: [number, number, number] }> = [
+      { z: 0, rx: 18, ry: 18, rgb: [24, 24, 28] },
+      { z: 18, rx: 18, ry: 18, rgb: [210, 42, 42] },
+      { z: 36, rx: 18, ry: 18, rgb: [38, 152, 68] },
+      { z: 54, rx: 18, ry: 18, rgb: [240, 200, 160] },
+    ];
+    const verts: number[] = [];
+    const rgbList: number[] = [];
+    const ringPt = (ri: number, si: number): [number, number, number] => {
+      const a = (si / radialSegs) * Math.PI * 2;
+      return [Math.cos(a) * rings[ri].rx, Math.sin(a) * rings[ri].ry, rings[ri].z];
+    };
+    const pushT = (
+      a: [number, number, number],
+      b: [number, number, number],
+      c: [number, number, number],
+      rgb: [number, number, number]
+    ) => {
+      verts.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+      rgbList.push(rgb[0], rgb[1], rgb[2]);
+    };
+    const botCenter: [number, number, number] = [0, 0, rings[0].z];
+    for (let s = 0; s < radialSegs; s++) {
+      pushT(botCenter, ringPt(0, (s + 1) % radialSegs), ringPt(0, s), rings[0].rgb);
+    }
+    for (let r = 0; r < rings.length - 1; r++) {
+      const col = rings[r + 1].rgb;
+      for (let s = 0; s < radialSegs; s++) {
+        const sn = (s + 1) % radialSegs;
+        const p00 = ringPt(r, s);
+        const p10 = ringPt(r, sn);
+        const p11 = ringPt(r + 1, sn);
+        const p01 = ringPt(r + 1, s);
+        pushT(p00, p10, p11, col);
+        pushT(p00, p11, p01, col);
+      }
+    }
+    const lastR = rings.length - 1;
+    const topCenter: [number, number, number] = [0, 0, rings[lastR].z];
+    for (let s = 0; s < radialSegs; s++) {
+      pushT(topCenter, ringPt(lastR, s), ringPt(lastR, (s + 1) % radialSegs), rings[lastR].rgb);
+    }
+
+    const statueGeo = new THREE.BufferGeometry();
+    statueGeo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    const statueNorm = normalizeToPrinterZUp(statueGeo);
+    statueGeo.dispose();
+
+    const statue: SceneModel = {
+      id: 'statue_by_region',
+      name: 'statue_by_region',
+      geometry: statueNorm.geometry,
+      position: [0, 0, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      slotIndex: 0,
+      colorBands: [],
+      triangleColorsRgb: new Uint8Array(rgbList),
+      visible: true,
+      dimensions: statueNorm.dimensions,
+      triangleCount: statueNorm.triangleCount,
+    };
+
+    const seg = autoSegmentMesh(statue, {
+      method: 'glb_texture_colors',
+      angleThresholdDeg: 32,
+      targetParts: 4,
+      maxColorsPerPlate: 4,
+    });
+    expect(seg.regions.length).toBeGreaterThanOrEqual(3);
+
+    const parts = extractRegionsToMultipartModels(statue, seg.regions, 'by_region');
+    expect(parts.length).toBeGreaterThanOrEqual(3);
+    for (const part of parts) {
+      const posArr = part.geometry.attributes.position.array as Float32Array;
+      const insp = inspectMeshOpenEdges(posArr);
+      expect(insp.openEdgeCount).toBe(0);
+      expect(computeSignedVolume(posArr)).toBeGreaterThan(0);
+      expect(part.position[2]).toBe(0);
+      part.geometry.computeBoundingBox();
+      expect(Math.abs(part.geometry.boundingBox?.min.z ?? 99)).toBeLessThan(0.01);
+      expect(part.triangleColorsRgb?.length).toBe(part.triangleCount * 3);
+    }
+
+    const withDowels = extractRegionsToMultipartModels(statue, seg.regions, 'by_region', {
+      solidify: { enabled: true, mode: 'auto', groundDisconnectedComponents: true },
+      connectors: {
+        enabled: true,
+        kind: 'dowel',
+        shape: 'hex',
+        diameterMm: 4.5,
+        depthMm: 4.0,
+        toleranceMm: 0.2,
+        countPerCut: 1,
+      },
+    });
+    const dowelParts = withDowels.filter((p) => p.id.startsWith('dowel_'));
+    const bodyParts = withDowels.filter((p) => !p.id.startsWith('dowel_'));
+    expect(bodyParts.length).toBeGreaterThanOrEqual(3);
+    expect(dowelParts.length).toBeGreaterThanOrEqual(1);
+    for (const p of withDowels) {
+      const posArr = p.geometry.attributes.position.array as Float32Array;
+      expect(inspectMeshOpenEdges(posArr).openEdgeCount).toBe(0);
+      expect(computeSignedVolume(posArr)).toBeGreaterThan(0);
+    }
+    // Check deduplication: at most 1 dowel per shared boundary loop between stacked bands
+    expect(dowelParts.length).toBeLessThanOrEqual(bodyParts.length);
+  });
+
+  test('12. cutModelAtHeight supports dowel, plug, customPoints, thin-wall clamping, and backward compat', () => {
+    const makeBox = (w: number, d: number, h: number, id: string): SceneModel => {
+      const raw = new THREE.BoxGeometry(w, d, h);
+      const norm = normalizeToPrinterZUp(raw);
+      raw.dispose();
+      const rgb = new Uint8Array(norm.triangleCount * 3);
+      for (let t = 0; t < norm.triangleCount; t++) {
+        rgb[t * 3] = 180;
+        rgb[t * 3 + 1] = 120;
+        rgb[t * 3 + 2] = 60;
+      }
+      return {
+        id,
+        name: id,
+        geometry: norm.geometry,
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+        slotIndex: 0,
+        colorBands: [],
+        triangleColorsRgb: rgb,
+        visible: true,
+        dimensions: norm.dimensions,
+        triangleCount: norm.triangleCount,
+      };
+    };
+
+    const box = makeBox(36, 28, 24, 'conn_box');
+    const origVol = computeSignedVolume(box.geometry.attributes.position.array as Float32Array);
+
+    // Backward compatibility (omitted connectorOptions)
+    const plain = cutModelAtHeight(box, 12);
+    expect(plain).not.toBeNull();
+    expect(plain!.connectors.length).toBe(0);
+    expect(plain!.connectorCount).toBe(0);
+
+    // Dowel mode (2 auto connectors)
+    const dowelCut = cutModelAtHeight(box, 12, {
+      enabled: true,
+      kind: 'dowel',
+      shape: 'hex',
+      diameterMm: 4.5,
+      depthMm: 4.0,
+      toleranceMm: 0.2,
+      countPerCut: 2,
+    });
+    expect(dowelCut).not.toBeNull();
+    expect(dowelCut!.connectorCount).toBe(2);
+    expect(dowelCut!.connectors.length).toBe(2);
+    for (const part of [dowelCut!.bottom, dowelCut!.top, ...dowelCut!.connectors]) {
+      const arr = part.geometry.attributes.position.array as Float32Array;
+      expect(inspectMeshOpenEdges(arr).openEdgeCount).toBe(0);
+      expect(computeSignedVolume(arr)).toBeGreaterThan(0);
+    }
+    const dowelVolSum =
+      computeSignedVolume(dowelCut!.bottom.geometry.attributes.position.array as Float32Array) +
+      computeSignedVolume(dowelCut!.top.geometry.attributes.position.array as Float32Array);
+    expect(dowelVolSum).toBeLessThan(origVol);
+
+    // Plug mode (2 auto connectors; peg protrudes above cut on bottom part)
+    const plugCut = cutModelAtHeight(box, 12, {
+      enabled: true,
+      kind: 'plug',
+      shape: 'cylinder',
+      diameterMm: 4.5,
+      depthMm: 4.0,
+      toleranceMm: 0.2,
+      countPerCut: 2,
+    });
+    expect(plugCut).not.toBeNull();
+    expect(plugCut!.connectorCount).toBe(2);
+    expect(plugCut!.connectors.length).toBe(0);
+    expect(inspectMeshOpenEdges(plugCut!.bottom.geometry.attributes.position.array as Float32Array).openEdgeCount).toBe(0);
+    expect(inspectMeshOpenEdges(plugCut!.top.geometry.attributes.position.array as Float32Array).openEdgeCount).toBe(0);
+    expect(computeSignedVolume(plugCut!.bottom.geometry.attributes.position.array as Float32Array)).toBeGreaterThan(0);
+    expect(computeSignedVolume(plugCut!.top.geometry.attributes.position.array as Float32Array)).toBeGreaterThan(0);
+    expect(plugCut!.bottom.dimensions[2]).toBeGreaterThan(12);
+
+    // Custom points mode
+    const customCut = cutModelAtHeight(box, 12, {
+      enabled: true,
+      kind: 'dowel',
+      shape: 'square',
+      diameterMm: 4.0,
+      depthMm: 3.5,
+      toleranceMm: 0.2,
+      countPerCut: 2,
+      customPoints: [
+        [6, 0],
+        [-6, 0],
+      ],
+    });
+    expect(customCut).not.toBeNull();
+    expect(customCut!.connectorCount).toBe(2);
+    expect(inspectMeshOpenEdges(customCut!.bottom.geometry.attributes.position.array as Float32Array).openEdgeCount).toBe(0);
+    expect(inspectMeshOpenEdges(customCut!.top.geometry.attributes.position.array as Float32Array).openEdgeCount).toBe(0);
+
+    // Thin plate clamping (40x40x4mm cut at Z=2mm with excessive depthMm=8.0)
+    const thinPlate = makeBox(40, 40, 4, 'thin_plate');
+    const thinCut = cutModelAtHeight(thinPlate, 2, {
+      enabled: true,
+      kind: 'dowel',
+      shape: 'hex',
+      diameterMm: 4.5,
+      depthMm: 8.0,
+      toleranceMm: 0.2,
+      countPerCut: 2,
+    });
+    expect(thinCut).not.toBeNull();
+    expect(inspectMeshOpenEdges(thinCut!.bottom.geometry.attributes.position.array as Float32Array).openEdgeCount).toBe(0);
+    expect(inspectMeshOpenEdges(thinCut!.top.geometry.attributes.position.array as Float32Array).openEdgeCount).toBe(0);
+    expect(thinCut!.bottom.dimensions[2]).toBeLessThanOrEqual(2.05);
+    expect(thinCut!.top.dimensions[2]).toBeLessThanOrEqual(2.05);
+  });
+
+  test('13. addSurfacePegToModel and createPrintableDowelPinModel produce watertight aligned solids across shapes', () => {
+    const raw = new THREE.BoxGeometry(20, 20, 20);
+    const norm = normalizeToPrinterZUp(raw);
+    raw.dispose();
+    const rgb = new Uint8Array(norm.triangleCount * 3);
+    const faceSlotMap: Record<number, 0 | 1 | 2 | 3> = {};
+    for (let t = 0; t < norm.triangleCount; t++) {
+      rgb[t * 3] = 40;
+      rgb[t * 3 + 1] = 160;
+      rgb[t * 3 + 2] = 220;
+      faceSlotMap[t] = (t % 2) as 0 | 1;
+    }
+    const baseModel: SceneModel = {
+      id: 'peg_host',
+      name: 'peg_host',
+      geometry: norm.geometry,
+      position: [0, 0, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      slotIndex: 0,
+      colorBands: [],
+      triangleColorsRgb: rgb,
+      faceSlotMap,
+      visible: true,
+      dimensions: norm.dimensions,
+      triangleCount: norm.triangleCount,
+    };
+
+    const withPeg = addSurfacePegToModel(baseModel, [10, 0, 10], [1, 0, 0], {
+      shape: 'hex',
+      diameterMm: 4.5,
+      heightMm: 4.0,
+      faceIndex: 0,
+    });
+    const pegArr = withPeg.geometry.attributes.position.array as Float32Array;
+    expect(withPeg.triangleCount).toBeGreaterThan(baseModel.triangleCount);
+    expect(inspectMeshOpenEdges(pegArr).openEdgeCount).toBe(0);
+    expect(computeSignedVolume(pegArr)).toBeGreaterThan(0);
+    expect(withPeg.triangleColorsRgb?.length).toBe(withPeg.triangleCount * 3);
+    expect(Object.keys(withPeg.faceSlotMap ?? {}).length).toBe(withPeg.triangleCount);
+
+    for (const shape of ['hex', 'cylinder', 'square'] as const) {
+      const dowel = createPrintableDowelPinModel({
+        shape,
+        diameterMm: 4.5,
+        depthMm: 4.0,
+        toleranceMm: 0.2,
+      });
+      const dArr = dowel.geometry.attributes.position.array as Float32Array;
+      expect(inspectMeshOpenEdges(dArr).openEdgeCount).toBe(0);
+      expect(computeSignedVolume(dArr)).toBeGreaterThan(0);
+      dowel.geometry.computeBoundingBox();
+      expect(Math.abs(dowel.geometry.boundingBox?.min.z ?? 99)).toBeLessThan(0.01);
+      expect(dowel.position[2]).toBe(0);
+    }
   });
 });

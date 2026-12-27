@@ -2,6 +2,18 @@ import * as THREE from 'three';
 import type { SceneModel, SegmentedRegion } from '../types/slicer';
 import { ensureOutwardWinding, normalizeToPrinterZUp } from './meshLoader';
 import { autoArrangeModels, cutModelAtHeight } from './stlExporter';
+import {
+  type ConnectorOptions,
+  type SolidifyJointInfo,
+  type SolidifyOptions,
+  createPrintableDowelPinModel,
+  solidifyOpenShell,
+} from './meshSolidifier';
+
+export interface ExtractRegionsOptions {
+  solidify?: Partial<SolidifyOptions>;
+  connectors?: ConnectorOptions;
+}
 
 export interface AutoSegmentOptions {
   method: 'glb_texture_colors' | 'smart_parts' | 'relief_emboss' | 'height_zones';
@@ -1421,7 +1433,8 @@ export function splitModelIntoSolidColorSections(
   model: SceneModel,
   regions: SegmentedRegion[],
   maxColorsPerPlate = 4,
-  targetSections?: number
+  targetSections?: number,
+  connectorOptions?: ConnectorOptions
 ): SceneModel[] {
   const limit = Math.max(1, Math.min(4, maxColorsPerPlate));
   const posAttr = model.geometry.attributes.position;
@@ -1627,14 +1640,20 @@ export function splitModelIntoSolidColorSections(
 
   // Sequential watertight planar cuts (bottom -> middle -> top)
   const rawPieces: SceneModel[] = [];
+  const allConnectors: SceneModel[] = [];
   let remaining: SceneModel = workingModel;
   let prevCutZ = 0;
   for (const zAbs of cutZs) {
     const relCut = zAbs - prevCutZ;
     if (relCut <= 0.5 || relCut >= remaining.dimensions[2] - 0.5) continue;
-    const split = cutModelAtHeight(remaining, relCut);
+    const split = cutModelAtHeight(remaining, relCut, connectorOptions);
     if (!split) continue;
     rawPieces.push(split.bottom);
+    if (split.connectors.length > 0) {
+      for (const c of split.connectors) {
+        allConnectors.push({ ...c, plateGroup: 1 });
+      }
+    }
     remaining = split.top;
     prevCutZ = zAbs;
   }
@@ -1847,7 +1866,7 @@ export function splitModelIntoSolidColorSections(
     normBaked.geometry.dispose();
   }
 
-  return autoArrangeModels(solidParts);
+  return autoArrangeModels([...solidParts, ...allConnectors]);
 }
 
 /**
@@ -1855,12 +1874,14 @@ export function splitModelIntoSolidColorSections(
  * - `by_plate_group`: For continuous single-shell figurines (largest welded component >= 70% area)
  *   spanning >= 2 plate groups, cuts watertight solid horizontal sections near neck/waist minima
  *   so every piece prints solidly in <= 4 IFS colors. For multi-shell kits, groups intact shells.
- * - `by_region`: Creates 1 single-color physical part per segmented region (0 purge waste, glue/snap assembly!).
+ * - `by_region`: Creates 1 single-color physical part per segmented region (0 purge waste, glue/snap assembly!),
+ *   auto-solidifying open shells into watertight solids grounded at Z = 0 by default.
  */
 export function extractRegionsToMultipartModels(
   model: SceneModel,
   regions: SegmentedRegion[],
-  mode: 'by_plate_group' | 'by_region'
+  mode: 'by_plate_group' | 'by_region',
+  extractOptions?: ExtractRegionsOptions
 ): SceneModel[] {
   if (mode === 'by_plate_group') {
     const plateGroups = new Set(regions.map((r) => Math.max(1, r.plateGroup || 1)));
@@ -1873,7 +1894,8 @@ export function extractRegionsToMultipartModels(
           model,
           regions,
           4,
-          Math.min(3, plateGroups.size)
+          Math.min(3, plateGroups.size),
+          extractOptions?.connectors
         );
         if (solid.length >= 2) return solid;
       }
@@ -1909,6 +1931,9 @@ export function extractRegionsToMultipartModels(
   }
 
   const outModels: SceneModel[] = [];
+  const shouldSolidify = extractOptions?.solidify?.enabled !== false;
+  const jointMap = new Map<string, SolidifyJointInfo>();
+
   const xform = new THREE.Matrix4().compose(
     new THREE.Vector3(0, 0, 0),
     new THREE.Quaternion().setFromEuler(
@@ -1961,9 +1986,9 @@ export function extractRegionsToMultipartModels(
           .set(posAttr.getX(src0 + k), posAttr.getY(src0 + k), posAttr.getZ(src0 + k))
           .applyMatrix4(xform);
         const dst = (newT * 3 + k) * 3;
-        positions[dst] = tmpV.x;
-        positions[dst + 1] = tmpV.y;
-        positions[dst + 2] = tmpV.z;
+        positions[dst] = Math.fround(tmpV.x);
+        positions[dst + 1] = Math.fround(tmpV.y);
+        positions[dst + 2] = Math.fround(tmpV.z);
       }
       if (rgbOut && origRgb && origTri * 3 + 2 < origRgb.length) {
         rgbOut[newT * 3] = origRgb[origTri * 3];
@@ -1979,21 +2004,76 @@ export function extractRegionsToMultipartModels(
       arr.push(newT);
     }
 
+    let finalPositions: Float32Array = positions;
+    let finalRgb: Uint8Array | undefined = rgbOut;
+    let finalFaceSlotMap: Record<number, 0 | 1 | 2 | 3> = faceSlotMap;
+    let topologyChanged = false;
+
+    if (shouldSolidify) {
+      const solidRes = solidifyOpenShell(
+        positions,
+        {
+          ...extractOptions?.solidify,
+          enabled: true,
+          groundDisconnectedComponents:
+            mode === 'by_region'
+              ? (extractOptions?.solidify?.groundDisconnectedComponents ?? true)
+              : (extractOptions?.solidify?.groundDisconnectedComponents ?? false),
+          connectors: extractOptions?.connectors,
+        },
+        {
+          triangleColorsRgb: rgbOut,
+          faceSlotMap,
+        }
+      );
+      if (solidRes.triangleCount >= 4) {
+        finalPositions = solidRes.positions;
+        finalRgb = solidRes.triangleColorsRgb;
+        if (solidRes.faceSlotMap) {
+          finalFaceSlotMap = solidRes.faceSlotMap;
+        }
+        topologyChanged = solidRes.wasOpenShell || solidRes.triangleCount !== triList.length;
+        for (const joint of solidRes.socketJoints) {
+          if (!jointMap.has(joint.key)) {
+            jointMap.set(joint.key, joint);
+          }
+        }
+      }
+    }
+
     const rawGeo = new THREE.BufferGeometry();
-    rawGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    rawGeo.setAttribute('position', new THREE.BufferAttribute(finalPositions, 3));
     const norm = normalizeToPrinterZUp(rawGeo);
     rawGeo.dispose();
 
-    const distinctSlots = new Set(Object.values(faceSlotMap));
+    const distinctSlots = new Set(Object.values(finalFaceSlotMap));
     const primarySlot = slotRemap.get(grp.regions[0]?.assignedSlot ?? 0) ?? 0;
 
-    const subRegions: SegmentedRegion[] = grp.regions.map((r, idx) => ({
-      ...r,
-      id: idx + 1,
-      assignedSlot: slotRemap.get(r.assignedSlot) ?? 0,
-      triangleIndices: newRegMap.get(r.id) ?? [],
-      plateGroup: grp.plateGroup,
-    }));
+    // Keep region triangleIndices valid after solidification adds cap/wall triangles or removes dust
+    const subRegions: SegmentedRegion[] = grp.regions.map((r, idx) => {
+      let nextIndices: number[];
+      if (topologyChanged) {
+        if (grp.regions.length === 1) {
+          nextIndices = Array.from({ length: norm.triangleCount }, (_, ti) => ti);
+        } else {
+          const targetSlot = slotRemap.get(r.assignedSlot) ?? 0;
+          const matched: number[] = [];
+          for (let ti = 0; ti < norm.triangleCount; ti++) {
+            if ((finalFaceSlotMap[ti] ?? primarySlot) === targetSlot) matched.push(ti);
+          }
+          nextIndices = matched;
+        }
+      } else {
+        nextIndices = newRegMap.get(r.id) ?? [];
+      }
+      return {
+        ...r,
+        id: idx + 1,
+        assignedSlot: slotRemap.get(r.assignedSlot) ?? 0,
+        triangleIndices: nextIndices,
+        plateGroup: grp.plateGroup,
+      };
+    });
 
     outModels.push({
       id: `${model.id}_part_${grp.plateGroup}_${outModels.length}_${Date.now()}`,
@@ -2007,14 +2087,33 @@ export function extractRegionsToMultipartModels(
       scale: [1, 1, 1],
       slotIndex: primarySlot,
       colorBands: [],
-      faceSlotMap: distinctSlots.size > 1 ? faceSlotMap : undefined,
-      triangleColorsRgb: rgbOut,
+      faceSlotMap: distinctSlots.size > 1 ? finalFaceSlotMap : undefined,
+      triangleColorsRgb: finalRgb,
       segmentedRegions: subRegions,
       plateGroup: grp.plateGroup,
       visible: true,
       dimensions: norm.dimensions,
       triangleCount: norm.triangleCount,
     });
+  }
+
+  // Emit 1 horizontal printable dowel pin per deduplicated shared socket joint
+  if (extractOptions?.connectors?.enabled && extractOptions.connectors.kind === 'dowel' && jointMap.size > 0) {
+    let dowelIdx = 1;
+    for (const joint of jointMap.values()) {
+      const shapeLabel = joint.shape === 'hex' ? 'Hex' : joint.shape === 'square' ? 'Quad' : 'Cil';
+      outModels.push(
+        createPrintableDowelPinModel({
+          shape: joint.shape,
+          diameterMm: joint.diameterMm,
+          depthMm: joint.depthMm,
+          toleranceMm: joint.toleranceMm,
+          name: `${model.name} — Cavilha ${dowelIdx++} (${shapeLabel})`,
+          plateGroup: 1,
+          slotIndex: 0,
+        })
+      );
+    }
   }
 
   return autoArrangeModels(outModels);

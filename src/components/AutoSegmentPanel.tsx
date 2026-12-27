@@ -27,9 +27,17 @@ import {
   exportModelToColoredPLY,
   extractPhotoPalette,
   extractRegionsToMultipartModels,
+  type ExtractRegionsOptions,
   planMultiColorPlates,
   projectReferenceImageColors,
 } from '../engine/meshSegmenter';
+import {
+  DEFAULT_CONNECTOR_OPTIONS,
+  DEFAULT_SOLIDIFY_OPTIONS,
+  type ConnectorKind,
+  type ConnectorShape,
+  type SolidifyMode,
+} from '../engine/meshSolidifier';
 import { exportModelsToBinarySTL } from '../engine/stlExporter';
 import type {
   AiSegmenterBackend,
@@ -134,6 +142,18 @@ export function AutoSegmentPanel({
   // RTX 3060 / Cloud GPU Worker health
   const [gpuHealth, setGpuHealth] = useState<AiSegmenterHealth | null>(null);
   const [checkingGpu, setCheckingGpu] = useState(false);
+
+  // Auto-solidification & assembly connectors (Step 3)
+  const [autoSolidify, setAutoSolidify] = useState<boolean>(DEFAULT_SOLIDIFY_OPTIONS.enabled);
+  const [solidifyMode, setSolidifyMode] = useState<SolidifyMode>(DEFAULT_SOLIDIFY_OPTIONS.mode);
+  const [wallThicknessMm, setWallThicknessMm] = useState<number>(DEFAULT_SOLIDIFY_OPTIONS.wallThicknessMm);
+  const [enableConnectors, setEnableConnectors] = useState<boolean>(DEFAULT_CONNECTOR_OPTIONS.enabled);
+  const [connectorKind, setConnectorKind] = useState<ConnectorKind>(DEFAULT_CONNECTOR_OPTIONS.kind);
+  const [connectorShape, setConnectorShape] = useState<ConnectorShape>(DEFAULT_CONNECTOR_OPTIONS.shape);
+  const [connectorDiameterMm, setConnectorDiameterMm] = useState<number>(DEFAULT_CONNECTOR_OPTIONS.diameterMm);
+  const [connectorDepthMm, setConnectorDepthMm] = useState<number>(DEFAULT_CONNECTOR_OPTIONS.depthMm);
+  const [connectorToleranceMm, setConnectorToleranceMm] = useState<number>(DEFAULT_CONNECTOR_OPTIONS.toleranceMm);
+  const [connectorCountPerCut, setConnectorCountPerCut] = useState<number>(DEFAULT_CONNECTOR_OPTIONS.countPerCut);
 
   const revokeRefImageUrl = () => {
     if (refImageUrlRef.current) {
@@ -517,7 +537,24 @@ export function AutoSegmentPanel({
       onToast('Analise o modelo primeiro antes de gerar as peças.', 'err');
       return;
     }
-    const parts = extractRegionsToMultipartModels(model, model.segmentedRegions, mode);
+    const extractOpts: ExtractRegionsOptions = {
+      solidify: {
+        enabled: autoSolidify,
+        mode: solidifyMode,
+        wallThicknessMm,
+        groundDisconnectedComponents: mode === 'by_region',
+      },
+      connectors: {
+        enabled: enableConnectors,
+        kind: connectorKind,
+        shape: connectorShape,
+        diameterMm: connectorDiameterMm,
+        depthMm: connectorDepthMm,
+        toleranceMm: connectorToleranceMm,
+        countPerCut: connectorCountPerCut,
+      },
+    };
+    const parts = extractRegionsToMultipartModels(model, model.segmentedRegions, mode, extractOpts);
     if (parts.length === 0) {
       onToast('Não foi possível gerar peças válidas.', 'err');
       return;
@@ -1295,6 +1332,139 @@ export function AutoSegmentPanel({
           </>
         ) : (
           <>
+            <div
+              data-section="assembly-solidify"
+              className="p-2.5 rounded-lg bg-[#14171d] border border-[#2f3646] space-y-2 text-[11px]"
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-white text-[11px]">Montagem &amp; Solidificação</span>
+                <span className="text-[9px] text-[#8c95a6]">AD5X Estanque</span>
+              </div>
+
+              <label className="flex items-center gap-2 text-[#e5e7eb] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoSolidify}
+                  onChange={(e) => setAutoSolidify(e.target.checked)}
+                  className="accent-[#00b36b]"
+                />
+                <span>Auto-solidificar cascas abertas (Z = 0)</span>
+              </label>
+
+              {autoSolidify && (
+                <div className="grid grid-cols-2 gap-1.5 pl-5">
+                  <select
+                    value={solidifyMode}
+                    onChange={(e) => setSolidifyMode(e.target.value as SolidifyMode)}
+                    className="bg-[#1b1f27] border border-[#2f3646] rounded px-1.5 py-1 text-[10px] text-[#e5e7eb]"
+                  >
+                    <option value="auto">Auto (Recomendado)</option>
+                    <option value="cap_loops">Fechar Bordas</option>
+                    <option value="thicken">Espessar Parede</option>
+                  </select>
+                  <label className="flex items-center gap-1 text-[10px] text-[#9aa3b2]">
+                    <span>Esp.</span>
+                    <input
+                      type="number"
+                      min={0.8}
+                      max={8}
+                      step={0.2}
+                      value={wallThicknessMm}
+                      onChange={(e) => setWallThicknessMm(Math.max(0.8, Number(e.target.value) || 2.4))}
+                      className="w-full bg-[#1b1f27] border border-[#2f3646] rounded px-1.5 py-1 text-[10px] text-[#e5e7eb] font-mono-num"
+                    />
+                    <span>mm</span>
+                  </label>
+                </div>
+              )}
+
+              <div className="border-t border-[#262b36] pt-2">
+                <label className="flex items-center gap-2 text-[#e5e7eb] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={enableConnectors}
+                    onChange={(e) => setEnableConnectors(e.target.checked)}
+                    className="accent-[#00b36b]"
+                  />
+                  <span>Conectores de montagem nos cortes</span>
+                </label>
+              </div>
+
+              {enableConnectors && (
+                <div className="space-y-1.5 pl-5">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select
+                      value={connectorKind}
+                      onChange={(e) => setConnectorKind(e.target.value as ConnectorKind)}
+                      className="bg-[#1b1f27] border border-[#2f3646] rounded px-1.5 py-1 text-[10px] text-[#e5e7eb]"
+                    >
+                      <option value="dowel">Cavilha Solta (2 furos)</option>
+                      <option value="plug">Pino Embutido + Furo</option>
+                    </select>
+                    <select
+                      value={connectorShape}
+                      onChange={(e) => setConnectorShape(e.target.value as ConnectorShape)}
+                      className="bg-[#1b1f27] border border-[#2f3646] rounded px-1.5 py-1 text-[10px] text-[#e5e7eb]"
+                    >
+                      <option value="hex">Hexagonal (sem giro)</option>
+                      <option value="cylinder">Cilíndrico</option>
+                      <option value="square">Quadrado</option>
+                    </select>
+                  </div>
+                  <div className="grid grid-cols-4 gap-1 text-[10px] text-[#9aa3b2]">
+                    <label className="space-y-0.5">
+                      <span>Ø mm</span>
+                      <input
+                        type="number"
+                        min={2}
+                        max={12}
+                        step={0.5}
+                        value={connectorDiameterMm}
+                        onChange={(e) => setConnectorDiameterMm(Math.max(2, Number(e.target.value) || 4.5))}
+                        className="w-full bg-[#1b1f27] border border-[#2f3646] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span>Prof.</span>
+                      <input
+                        type="number"
+                        min={1.5}
+                        max={15}
+                        step={0.5}
+                        value={connectorDepthMm}
+                        onChange={(e) => setConnectorDepthMm(Math.max(1.5, Number(e.target.value) || 4))}
+                        className="w-full bg-[#1b1f27] border border-[#2f3646] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span>Folga</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={0.8}
+                        step={0.05}
+                        value={connectorToleranceMm}
+                        onChange={(e) => setConnectorToleranceMm(Math.max(0, Number(e.target.value) || 0))}
+                        className="w-full bg-[#1b1f27] border border-[#2f3646] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span>Pinos</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={8}
+                        step={1}
+                        value={connectorCountPerCut}
+                        onChange={(e) => setConnectorCountPerCut(Math.max(1, Math.min(8, Math.round(Number(e.target.value) || 2))))}
+                        className="w-full bg-[#1b1f27] border border-[#2f3646] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                      />
+                    </label>
+                  </div>
+                </div>
+              )}
+            </div>
+
             {plateSummary.length <= 1 ? (
               <div className="space-y-3">
                 <div className="p-3 rounded-lg bg-[#00b36b]/12 border border-[#00b36b]/40 space-y-2.5">

@@ -26,6 +26,13 @@ import { buildAD5XGcode3mf, triggerDesktopOrBrowserDownload } from './engine/exp
 import { parseOrcaGcodeToSliceResult } from './engine/gcodeParser';
 import { createCalibrationModel, createSampleModel, loadModelFromBuffer } from './engine/meshLoader';
 import { analyzeModelColors, autoSegmentMesh, cleanupModelMicroIslands } from './engine/meshSegmenter';
+import {
+  addSurfacePegToModel,
+  createPrintableDowelPinModel,
+  solidifySceneModel,
+  type ConnectorOptions,
+  type ConnectorShape,
+} from './engine/meshSolidifier';
 import { evaluatePrintabilityGuard, type PrintGuardFixId } from './engine/printabilityGuard';
 import { slicePlate } from './engine/slicerEngine';
 import { autoArrangeModels, cutModelAtHeight, exportModelsToBinarySTL } from './engine/stlExporter';
@@ -543,22 +550,96 @@ export default function App() {
   }, [models, pushHistorySnapshot, showToast]);
 
   const handleCutModelAtZ = useCallback(
-    (id: string, cutZ: number) => {
+    (id: string, cutZ: number, connectorOptions?: ConnectorOptions) => {
       const target = models.find((m) => m.id === id);
       if (!target) {
         showToast('Escolha uma altura Z dentro do volume da peça para cortar.', 'err');
         return;
       }
-      const split = cutModelAtHeight(target, cutZ);
+      const split = cutModelAtHeight(target, cutZ, connectorOptions);
       if (!split) {
         showToast('Escolha uma altura Z dentro do volume da peça para cortar.', 'err');
         return;
       }
       pushHistorySnapshot(models);
-      setModels((prev) => prev.flatMap((m) => (m.id === id ? [split.bottom, split.top] : [m])));
+      const inserted = [split.bottom, split.top, ...split.connectors];
+      setModels((prev) => {
+        const next = prev.flatMap((m) => (m.id === id ? inserted : [m]));
+        return split.connectors.length > 0 ? autoArrangeModels(next) : next;
+      });
       setSelectedModelId(split.top.id);
       setSliceResult(null);
-      showToast(`Peça cortada em Z = ${cutZ.toFixed(1)} mm (Base + Topo gerados na mesa).`);
+      if (split.connectorCount > 0) {
+        const kindLabel =
+          connectorOptions?.kind === 'plug'
+            ? 'pino(s) embutido(s)'
+            : `cavilha(s) + ${split.connectorCount * 2} furo(s)`;
+        showToast(`Peça cortada em Z = ${cutZ.toFixed(1)} mm com ${split.connectorCount} ${kindLabel}.`);
+      } else {
+        showToast(`Peça cortada em Z = ${cutZ.toFixed(1)} mm (Base + Topo gerados na mesa).`);
+      }
+    },
+    [models, pushHistorySnapshot, showToast]
+  );
+
+  const handleAddSurfacePeg = useCallback(
+    (
+      id: string,
+      localPoint: [number, number, number],
+      localNormal: [number, number, number],
+      options: { shape: ConnectorShape; diameterMm: number; heightMm: number; faceIndex?: number }
+    ) => {
+      const target = models.find((m) => m.id === id);
+      if (!target) return;
+      const updated = addSurfacePegToModel(target, localPoint, localNormal, options);
+      pushHistorySnapshot(models);
+      setModels((prev) => prev.map((m) => (m.id === id ? updated : m)));
+      setSliceResult(null);
+      showToast(
+        `Pino ${options.shape === 'hex' ? 'hexagonal' : options.shape === 'square' ? 'quadrado' : 'cilíndrico'} Ø${options.diameterMm.toFixed(1)}mm adicionado à face!`
+      );
+    },
+    [models, pushHistorySnapshot, showToast]
+  );
+
+  const handleSpawnDowelPin = useCallback(
+    (options: { shape: ConnectorShape; diameterMm: number; depthMm: number; toleranceMm: number }) => {
+      const dowel = createPrintableDowelPinModel({
+        ...options,
+        plateGroup: 1,
+        slotIndex: 0,
+      });
+      pushHistorySnapshot(models);
+      setModels((prev) => autoArrangeModels([...prev, dowel]));
+      setSelectedModelId(dowel.id);
+      setSliceResult(null);
+      showToast(`${dowel.name} adicionada à mesa (impressão horizontal).`);
+    },
+    [models, pushHistorySnapshot, showToast]
+  );
+
+  const handleSolidifyModel = useCallback(
+    (id: string) => {
+      const target = models.find((m) => m.id === id);
+      if (!target) return;
+      const { model: solid, result } = solidifySceneModel(target, {
+        enabled: true,
+        mode: 'auto',
+        wallThicknessMm: 2.4,
+        groundDisconnectedComponents: true,
+      });
+      pushHistorySnapshot(models);
+      setModels((prev) => prev.map((m) => (m.id === id ? solid : m)));
+      setSliceResult(null);
+      if (result.strategyUsed === 'already_solid') {
+        showToast('A peça já está sólida e estanque (nenhuma alteração necessária).');
+      } else {
+        showToast(
+          `Peça solidificada (${result.strategyUsed}): ${result.openEdgesBefore} → ${result.openEdgesAfter} bordas abertas` +
+            (result.discardedComponents > 0 ? `, ${result.discardedComponents} fragmento(s) removido(s)` : '') +
+            '.'
+        );
+      }
     },
     [models, pushHistorySnapshot, showToast]
   );
@@ -1748,6 +1829,9 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
               onDeleteModel={handleDeleteModel}
               onAutoArrange={handleAutoArrange}
               onCutModelAtZ={handleCutModelAtZ}
+              onAddSurfacePeg={handleAddSurfacePeg}
+              onSpawnDowelPin={handleSpawnDowelPin}
+              onSolidifyModel={handleSolidifyModel}
               onImportModel={handleImportModel}
               onDropFiles={handleDropFiles}
               onAddSampleModel={handleAddSampleModel}

@@ -7,6 +7,7 @@ import {
   FolderOpen,
   LayoutGrid,
   Layers,
+  Link2,
   Maximize2,
   Move,
   Paintbrush,
@@ -27,6 +28,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { AD5X_SPECS } from '../data/ad5xPresets';
 import { applyRegionsToFaceSlotMap, paintSmartCreaseFill, paintSphericalBrush } from '../engine/meshSegmenter';
+import type { ConnectorKind, ConnectorOptions, ConnectorShape } from '../engine/meshSolidifier';
 import type {
   AppTab,
   FlushSettings,
@@ -46,7 +48,20 @@ interface Viewport3DProps {
   onDuplicateModel: (id: string) => void;
   onDeleteModel: (id: string) => void;
   onAutoArrange: () => void;
-  onCutModelAtZ: (id: string, cutZ: number) => void;
+  onCutModelAtZ: (id: string, cutZ: number, connectorOptions?: ConnectorOptions) => void;
+  onAddSurfacePeg?: (
+    id: string,
+    localPoint: [number, number, number],
+    localNormal: [number, number, number],
+    options: { shape: ConnectorShape; diameterMm: number; heightMm: number; faceIndex?: number }
+  ) => void;
+  onSpawnDowelPin?: (options: {
+    shape: ConnectorShape;
+    diameterMm: number;
+    depthMm: number;
+    toleranceMm: number;
+  }) => void;
+  onSolidifyModel?: (id: string) => void;
   onImportModel: () => void;
   onDropFiles: (files: FileList) => void;
   onAddSampleModel: (preset: 'ad5x_badge_4color' | 'calibration_cube' | 'benchy_block' | 'ifs_keychain') => void;
@@ -78,7 +93,7 @@ const LINE_TYPE_COLORS: Record<LineType, number> = {
   travel: 0x64748b,
 };
 
-type PrepareTool = 'none' | 'move' | 'rotate' | 'scale' | 'lay_on_face' | 'cut' | 'paint';
+type PrepareTool = 'none' | 'move' | 'rotate' | 'scale' | 'lay_on_face' | 'cut' | 'connector' | 'paint';
 
 /** Computes the exact lowest Z coordinate after applying rotation (deg) and scale, so meshes land flush on Z=0. */
 function computeRotatedMinZ(
@@ -286,6 +301,9 @@ export function Viewport3D({
   onDeleteModel,
   onAutoArrange,
   onCutModelAtZ,
+  onAddSurfacePeg,
+  onSpawnDowelPin,
+  onSolidifyModel,
   onImportModel,
   onDropFiles,
   onAddSampleModel,
@@ -313,6 +331,7 @@ export function Viewport3D({
   const toolpathGroupRef = useRef<THREE.Group | null>(null);
   const towerMeshRef = useRef<THREE.Mesh | null>(null);
   const cutPlaneRef = useRef<THREE.Mesh | null>(null);
+  const cutMarkersGroupRef = useRef<THREE.Group | null>(null);
   const isDraggingGizmoRef = useRef(false);
   const lastGizmoDragEndRef = useRef(0);
   const isPaintingStrokeRef = useRef(false);
@@ -331,11 +350,27 @@ export function Viewport3D({
   const [paintMinZ, setPaintMinZ] = useState(0);
   const [paintMaxZ, setPaintMaxZ] = useState(5);
   const [cutZ, setCutZ] = useState(6);
+  const [cutConnEnabled, setCutConnEnabled] = useState(false);
+  const [cutConnKind, setCutConnKind] = useState<ConnectorKind>('dowel');
+  const [cutConnShape, setCutConnShape] = useState<ConnectorShape>('hex');
+  const [cutConnDiam, setCutConnDiam] = useState(4.5);
+  const [cutConnDepth, setCutConnDepth] = useState(4.0);
+  const [cutConnTol, setCutConnTol] = useState(0.2);
+  const [cutConnCount, setCutConnCount] = useState(2);
+  const [customCutPoints, setCustomCutPoints] = useState<Array<[number, number]>>([]);
+  const [manualConnShape, setManualConnShape] = useState<ConnectorShape>('hex');
+  const [manualConnDiam, setManualConnDiam] = useState(4.5);
+  const [manualConnHeight, setManualConnHeight] = useState(4.0);
+  const [manualConnTol, setManualConnTol] = useState(0.2);
   const [moveRatio, setMoveRatio] = useState(1);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
 
   const selectedModel = models.find((m) => m.id === selectedModelId) ?? null;
+
+  useEffect(() => {
+    setCustomCutPoints([]);
+  }, [activeTool, selectedModelId]);
 
   // Keep latest values in refs for Three.js pointer, gizmo & keyboard shortcut callbacks
   const latestRef = useRef({
@@ -345,10 +380,16 @@ export function Viewport3D({
     paintSlot,
     brushRadiusMm,
     smartFillAngleDeg,
+    cutConnEnabled,
+    cutConnDiam,
+    manualConnShape,
+    manualConnDiam,
+    manualConnHeight,
     models,
     selectedModelId,
     onSelectModel,
     onUpdateModel,
+    onAddSurfacePeg,
     onAutoArrange,
     onDeleteModel,
     onDuplicateModel,
@@ -364,10 +405,16 @@ export function Viewport3D({
     paintSlot,
     brushRadiusMm,
     smartFillAngleDeg,
+    cutConnEnabled,
+    cutConnDiam,
+    manualConnShape,
+    manualConnDiam,
+    manualConnHeight,
     models,
     selectedModelId,
     onSelectModel,
     onUpdateModel,
+    onAddSurfacePeg,
     onAutoArrange,
     onDeleteModel,
     onDuplicateModel,
@@ -521,6 +568,10 @@ export function Viewport3D({
     printerRoot.add(cutPlane);
     cutPlaneRef.current = cutPlane;
 
+    const cutMarkersGroup = new THREE.Group();
+    printerRoot.add(cutMarkersGroup);
+    cutMarkersGroupRef.current = cutMarkersGroup;
+
     const modelsGroup = new THREE.Group();
     printerRoot.add(modelsGroup);
     modelsGroupRef.current = modelsGroup;
@@ -615,6 +666,41 @@ export function Viewport3D({
         return;
       }
       if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5) return;
+      const cur = latestRef.current;
+
+      // 0) Cut plane click: toggle manual connector points when Z-Cut connectors are enabled
+      if (
+        cur.mode === 'prepare' &&
+        cur.activeTool === 'cut' &&
+        cur.cutConnEnabled &&
+        cutPlane.visible &&
+        cur.selectedModelId
+      ) {
+        const rect = renderer.domElement.getBoundingClientRect();
+        pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+        pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+        raycaster.setFromCamera(pointer, camera);
+        const planeHits = raycaster.intersectObject(cutPlane, false);
+        const selMesh = modelsGroup.children.find(
+          (ch) => ch.userData.modelId === cur.selectedModelId
+        );
+        if (planeHits.length > 0 && selMesh) {
+          const localPt = selMesh.worldToLocal(planeHits[0].point.clone());
+          const lx = Number(localPt.x.toFixed(2));
+          const ly = Number(localPt.y.toFixed(2));
+          const removeDist = Math.max(3, cur.cutConnDiam);
+          setCustomCutPoints((prev) => {
+            const idx = prev.findIndex((p) => Math.hypot(p[0] - lx, p[1] - ly) < removeDist);
+            if (idx >= 0) {
+              return prev.filter((_, i) => i !== idx);
+            }
+            if (prev.length >= 8) return prev;
+            return [...prev, [lx, ly]];
+          });
+          return;
+        }
+      }
+
       const hits = castModels(e);
       if (hits.length === 0) return;
 
@@ -622,9 +708,26 @@ export function Viewport3D({
       const mid = String(hit.object.userData.modelId || '');
       if (!mid) return;
 
-      const cur = latestRef.current;
       const model = cur.models.find((m) => m.id === mid);
       if (!model) return;
+
+      // 0b) Manual Connector Tool: click a 3D face to add a watertight peg
+      if (cur.activeTool === 'connector' && hit.face && cur.onAddSurfacePeg) {
+        const localPt = hit.object.worldToLocal(hit.point.clone());
+        const localNormal = hit.face.normal.clone().normalize();
+        cur.onAddSurfacePeg(
+          mid,
+          [localPt.x, localPt.y, localPt.z],
+          [localNormal.x, localNormal.y, localNormal.z],
+          {
+            shape: cur.manualConnShape,
+            diameterMm: cur.manualConnDiam,
+            heightMm: cur.manualConnHeight,
+            faceIndex: hit.faceIndex ?? undefined,
+          }
+        );
+        return;
+      }
 
       // 1) Lay on Face: align clicked face normal to -Z (down onto PEI bed) and land flush at Z=0
       if (cur.activeTool === 'lay_on_face' && hit.face) {
@@ -827,6 +930,8 @@ export function Viewport3D({
       else if (key === 'c') {
         setCutZ(Number(((sel.dimensions[2] * sel.scale[2]) / 2).toFixed(1)));
         setActiveTool((prev) => (prev === 'cut' ? 'none' : 'cut'));
+      } else if (key === 'k') {
+        setActiveTool((prev) => (prev === 'connector' ? 'none' : 'connector'));
       } else if (key === 'n') {
         setActiveTool((prev) => (prev === 'paint' ? 'none' : 'paint'));
       }
@@ -926,12 +1031,54 @@ export function Viewport3D({
       transform.attach(selectedMesh);
     }
 
-    // Show interactive Z-Cut Plane when Cut tool is active
+    // Show interactive Z-Cut Plane & custom connector preview pegs when Cut tool is active
     if (cutPlane) {
       const showCut = showSolidModels && mode === 'prepare' && activeTool === 'cut' && Boolean(selectedModel);
       cutPlane.visible = showCut;
       if (showCut && selectedModel) {
         cutPlane.position.set(selectedModel.position[0], selectedModel.position[1], cutZ);
+      }
+    }
+
+    const markersGroup = cutMarkersGroupRef.current;
+    if (markersGroup) {
+      while (markersGroup.children.length > 0) {
+        const ch = markersGroup.children[0] as THREE.Mesh;
+        markersGroup.remove(ch);
+        ch.geometry?.dispose();
+        if (Array.isArray(ch.material)) ch.material.forEach((m) => m.dispose());
+        else ch.material?.dispose();
+      }
+      if (
+        showSolidModels &&
+        mode === 'prepare' &&
+        activeTool === 'cut' &&
+        cutConnEnabled &&
+        selectedModel &&
+        selectedMesh &&
+        customCutPoints.length > 0
+      ) {
+        selectedMesh.updateMatrixWorld(true);
+        const radSegs = cutConnShape === 'hex' ? 6 : cutConnShape === 'square' ? 4 : 16;
+        const rotOffset = cutConnShape === 'hex' ? Math.PI / 6 : cutConnShape === 'square' ? Math.PI / 4 : 0;
+        const previewH = Math.max(2, cutConnDepth * 2);
+        for (const [lx, ly] of customCutPoints) {
+          const geo = new THREE.CylinderGeometry(cutConnDiam * 0.5, cutConnDiam * 0.5, previewH, radSegs);
+          geo.rotateX(Math.PI / 2); // align cylinder axis to Z-up
+          geo.rotateZ(rotOffset);
+          const mat = new THREE.MeshStandardMaterial({
+            color: 0x38bdf8,
+            transparent: true,
+            opacity: 0.78,
+            roughness: 0.3,
+          });
+          const marker = new THREE.Mesh(geo, mat);
+          const worldPt = new THREE.Vector3(lx, ly, cutZ / Math.max(0.01, selectedModel.scale[2]));
+          selectedMesh.localToWorld(worldPt);
+          if (group.parent) group.parent.worldToLocal(worldPt);
+          marker.position.copy(worldPt);
+          markersGroup.add(marker);
+        }
       }
     }
 
@@ -957,7 +1104,23 @@ export function Viewport3D({
         (selectionHelper.material as THREE.Material).dispose();
       }
     };
-  }, [models, selectedModelId, selectedModel, slots, mode, sliceResult, flush, activeTool, cutZ, colorViewMode]);
+  }, [
+    models,
+    selectedModelId,
+    selectedModel,
+    slots,
+    mode,
+    sliceResult,
+    flush,
+    activeTool,
+    cutZ,
+    cutConnEnabled,
+    customCutPoints,
+    cutConnDiam,
+    cutConnShape,
+    cutConnDepth,
+    colorViewMode,
+  ]);
 
   // Sync sliced toolpath lines in Preview mode (works for BOTH built-in & real OrcaSlicer C++ G-code!)
   useEffect(() => {
@@ -1154,6 +1317,7 @@ export function Viewport3D({
                 { id: 'scale' as const, label: 'Escala', icon: Maximize2, title: 'Escala [S] (Gizmo 3D + % / Altura mm)' },
                 { id: 'lay_on_face' as const, label: 'Deitar Face', icon: SquareDashedBottom, title: 'Deitar Face [F] — clique numa face para apoiar na mesa' },
                 { id: 'cut' as const, label: 'Cortar Z', icon: Scissors, title: 'Cortar Z [C] — dividir peça em Base + Topo' },
+                { id: 'connector' as const, label: 'Conector', icon: Link2, title: 'Conector [K] — adicionar pino na face 3D, gerar cavilha ou solidificar casca' },
                 { id: 'paint' as const, label: 'Pintura IFS', icon: Paintbrush, title: 'Pintura IFS [N] — pincel 3D, região IA, balde ou faixa Z' },
               ].map((tool) => {
                 const Icon = tool.icon;
@@ -1441,7 +1605,7 @@ export function Viewport3D({
           )}
 
           {activeTool === 'cut' && (
-            <div className="space-y-2 text-[12px]">
+            <div className="space-y-2 text-[12px] min-w-[290px]">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-white">Corte Plano Horizontal (Z)</span>
                 <span className="font-mono-num text-[#34d399] text-[11px]">Z = {cutZ.toFixed(1)} mm</span>
@@ -1455,6 +1619,108 @@ export function Viewport3D({
                 onChange={(e) => setCutZ(Number(e.target.value))}
                 className="w-full cursor-pointer"
               />
+
+              <div className="border-t border-[#2d323e] pt-2 space-y-1.5 text-[11px]">
+                <label className="flex items-center gap-2 text-[#e5e7eb] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cutConnEnabled}
+                    onChange={(e) => setCutConnEnabled(e.target.checked)}
+                    className="accent-[#00b36b]"
+                  />
+                  <span>Conectores de Montagem</span>
+                </label>
+
+                {cutConnEnabled && (
+                  <div className="space-y-1.5 pl-4">
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <select
+                        value={cutConnKind}
+                        onChange={(e) => setCutConnKind(e.target.value as ConnectorKind)}
+                        className="bg-[#14161a] border border-[#2d323e] rounded px-1.5 py-1 text-[10px] text-[#e5e7eb]"
+                      >
+                        <option value="dowel">Cavilha Solta</option>
+                        <option value="plug">Pino Embutido</option>
+                      </select>
+                      <select
+                        value={cutConnShape}
+                        onChange={(e) => setCutConnShape(e.target.value as ConnectorShape)}
+                        className="bg-[#14161a] border border-[#2d323e] rounded px-1.5 py-1 text-[10px] text-[#e5e7eb]"
+                      >
+                        <option value="hex">Hexagonal</option>
+                        <option value="cylinder">Cilíndrico</option>
+                        <option value="square">Quadrado</option>
+                      </select>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1 text-[10px] text-[#9aa3b2]">
+                      <label className="space-y-0.5">
+                        <span>Ø mm</span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={12}
+                          step={0.5}
+                          value={cutConnDiam}
+                          onChange={(e) => setCutConnDiam(Math.max(2, Number(e.target.value) || 4.5))}
+                          className="w-full bg-[#14161a] border border-[#2d323e] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span>Prof.</span>
+                        <input
+                          type="number"
+                          min={1.5}
+                          max={15}
+                          step={0.5}
+                          value={cutConnDepth}
+                          onChange={(e) => setCutConnDepth(Math.max(1.5, Number(e.target.value) || 4))}
+                          className="w-full bg-[#14161a] border border-[#2d323e] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span>Folga</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={0.8}
+                          step={0.05}
+                          value={cutConnTol}
+                          onChange={(e) => setCutConnTol(Math.max(0, Number(e.target.value) || 0))}
+                          className="w-full bg-[#14161a] border border-[#2d323e] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span>Pinos</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={8}
+                          step={1}
+                          value={cutConnCount}
+                          onChange={(e) => setCutConnCount(Math.max(1, Math.min(8, Math.round(Number(e.target.value) || 2))))}
+                          className="w-full bg-[#14161a] border border-[#2d323e] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] text-[#7dd3fc]">
+                      <span>
+                        {customCutPoints.length > 0
+                          ? `${customCutPoints.length} ponto(s) manual(is) no plano`
+                          : 'Clique no plano verde p/ posicionar pinos'}
+                      </span>
+                      {customCutPoints.length > 0 && (
+                        <button
+                          onClick={() => setCustomCutPoints([])}
+                          className="px-1.5 py-0.5 rounded bg-[#2a2f3a] hover:bg-[#353c4a] text-[#e5e7eb] text-[10px] cursor-pointer"
+                        >
+                          Limpar (Auto)
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
               <div className="flex justify-end gap-2">
                 <button
                   onClick={() => setActiveTool('none')}
@@ -1464,12 +1730,115 @@ export function Viewport3D({
                 </button>
                 <button
                   onClick={() => {
-                    onCutModelAtZ(selectedModel.id, cutZ);
+                    const connOpts: ConnectorOptions | undefined = cutConnEnabled
+                      ? {
+                          enabled: true,
+                          kind: cutConnKind,
+                          shape: cutConnShape,
+                          diameterMm: cutConnDiam,
+                          depthMm: cutConnDepth,
+                          toleranceMm: cutConnTol,
+                          countPerCut: cutConnCount,
+                          customPoints: customCutPoints.length > 0 ? customCutPoints : undefined,
+                        }
+                      : undefined;
+                    onCutModelAtZ(selectedModel.id, cutZ, connOpts);
+                    setCustomCutPoints([]);
                     setActiveTool('none');
                   }}
                   className="px-3 py-1 rounded bg-[#00b36b] hover:bg-[#00c978] text-[#0c1410] font-semibold text-[11px] cursor-pointer"
                 >
                   Executar Corte (Base + Topo)
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activeTool === 'connector' && (
+            <div className="space-y-2 text-[11px] min-w-[280px]">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-white">Conectores &amp; Solidificação</span>
+                <span className="text-[10px] text-[#7dd3fc]">Clique na face 3D p/ pino</span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5 text-[10px] text-[#9aa3b2]">
+                <label className="space-y-0.5 col-span-1">
+                  <span>Formato</span>
+                  <select
+                    value={manualConnShape}
+                    onChange={(e) => setManualConnShape(e.target.value as ConnectorShape)}
+                    className="w-full bg-[#14161a] border border-[#2d323e] rounded px-1 py-0.5 text-[#e5e7eb]"
+                  >
+                    <option value="hex">Hex</option>
+                    <option value="cylinder">Cil</option>
+                    <option value="square">Quad</option>
+                  </select>
+                </label>
+                <label className="space-y-0.5">
+                  <span>Ø mm</span>
+                  <input
+                    type="number"
+                    min={2}
+                    max={12}
+                    step={0.5}
+                    value={manualConnDiam}
+                    onChange={(e) => setManualConnDiam(Math.max(2, Number(e.target.value) || 4.5))}
+                    className="w-full bg-[#14161a] border border-[#2d323e] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                  />
+                </label>
+                <label className="space-y-0.5">
+                  <span>Alt./Prof.</span>
+                  <input
+                    type="number"
+                    min={1.5}
+                    max={15}
+                    step={0.5}
+                    value={manualConnHeight}
+                    onChange={(e) => setManualConnHeight(Math.max(1.5, Number(e.target.value) || 4))}
+                    className="w-full bg-[#14161a] border border-[#2d323e] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                  />
+                </label>
+                <label className="space-y-0.5">
+                  <span>Folga</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={0.8}
+                    step={0.05}
+                    value={manualConnTol}
+                    onChange={(e) => setManualConnTol(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full bg-[#14161a] border border-[#2d323e] rounded px-1 py-0.5 text-[#e5e7eb] font-mono-num"
+                  />
+                </label>
+              </div>
+              <div className="flex flex-wrap items-center justify-end gap-1.5">
+                {onSpawnDowelPin && (
+                  <button
+                    onClick={() =>
+                      onSpawnDowelPin({
+                        shape: manualConnShape,
+                        diameterMm: manualConnDiam,
+                        depthMm: manualConnHeight,
+                        toleranceMm: manualConnTol,
+                      })
+                    }
+                    className="px-2.5 py-1 rounded bg-[#1d2838] hover:bg-[#263449] border border-[#38bdf8]/40 text-[#7dd3fc] text-[10px] font-semibold cursor-pointer"
+                  >
+                    Gerar Cavilha Avulsa
+                  </button>
+                )}
+                {onSolidifyModel && (
+                  <button
+                    onClick={() => onSolidifyModel(selectedModel.id)}
+                    className="px-2.5 py-1 rounded bg-[#00b36b]/20 hover:bg-[#00b36b]/30 border border-[#00b36b]/40 text-[#34d399] text-[10px] font-semibold cursor-pointer"
+                  >
+                    Solidificar Casca Aberta
+                  </button>
+                )}
+                <button
+                  onClick={() => setActiveTool('none')}
+                  className="px-2.5 py-1 rounded bg-[#2a2f3a] text-white text-[10px] cursor-pointer"
+                >
+                  Concluir
                 </button>
               </div>
             </div>
