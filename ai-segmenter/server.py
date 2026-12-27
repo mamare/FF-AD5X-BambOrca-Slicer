@@ -125,6 +125,17 @@ def _find_p3sam_weight() -> Path | None:
     return None
 
 
+def _p3sam_runtime_ready() -> bool:
+    if _find_p3sam_weight() is None:
+        return False
+    auto_mask_py = Path(HUNYUAN_PART_DIR) / "P3-SAM" / "demo" / "auto_mask.py"
+    if not auto_mask_py.exists():
+        return False
+    import importlib.util
+
+    return all(importlib.util.find_spec(mod) is not None for mod in ("fpsample", "numba", "sonata"))
+
+
 def _detect_backends() -> list[str]:
     backends = ["spectral_cuda"]
     try:
@@ -135,7 +146,7 @@ def _detect_backends() -> list[str]:
             backends.insert(0, "sam2_multiview")
     except Exception:
         pass
-    if _find_p3sam_weight() is not None:
+    if _p3sam_runtime_ready():
         backends.insert(0, "hunyuan_p3sam")
     pf_dir = Path(PARTFIELD_DIR)
     if (pf_dir / "partfield").exists():
@@ -196,51 +207,47 @@ def _compute_welded_face_adjacency(mesh: trimesh.Trimesh) -> tuple[np.ndarray, n
             np.empty((0,), dtype=bool),
         )
 
-    qverts = np.round(verts * 500.0).astype(np.int64)
-    vert_map: dict[tuple[int, int, int], int] = {}
-    vid = np.empty(len(qverts), dtype=np.int64)
-    next_id = 0
-    for i, row in enumerate(qverts):
-        key = (int(row[0]), int(row[1]), int(row[2]))
-        existing = vert_map.get(key)
-        if existing is None:
-            vert_map[key] = next_id
-            vid[i] = next_id
-            next_id += 1
-        else:
-            vid[i] = existing
+    qverts = np.ascontiguousarray(np.round(verts * 500.0).astype(np.int64))
+    qview = qverts.view(np.dtype((np.void, qverts.dtype.itemsize * 3))).ravel()
+    _, vid = np.unique(qview, return_inverse=True)
+    vid = vid.astype(np.int64)
 
     wfaces = vid[faces]
-    edge_map: dict[tuple[int, int], list[int]] = {}
-    for fi in range(len(wfaces)):
-        a, b, c = int(wfaces[fi, 0]), int(wfaces[fi, 1]), int(wfaces[fi, 2])
-        for u, v in ((a, b), (b, c), (c, a)):
-            if u == v:
-                continue
-            ek = (u, v) if u < v else (v, u)
-            bucket = edge_map.get(ek)
-            if bucket is None:
-                edge_map[ek] = [fi]
-            elif len(bucket) < 6:
-                bucket.append(fi)
+    n_faces = len(wfaces)
+    u = np.concatenate([wfaces[:, 0], wfaces[:, 1], wfaces[:, 2]])
+    v = np.concatenate([wfaces[:, 1], wfaces[:, 2], wfaces[:, 0]])
+    fidx = np.tile(np.arange(n_faces, dtype=np.int64), 3)
 
-    pairs: list[tuple[int, int]] = []
-    for bucket in edge_map.values():
-        if len(bucket) == 2:
-            pairs.append((bucket[0], bucket[1]))
-        elif len(bucket) > 2:
-            for i in range(len(bucket)):
-                for j in range(i + 1, len(bucket)):
-                    pairs.append((bucket[i], bucket[j]))
-
-    if not pairs:
+    valid = u != v
+    u = u[valid]
+    v = v[valid]
+    fidx = fidx[valid]
+    if len(u) == 0:
         return (
             np.empty((0, 2), dtype=np.int64),
             np.empty((0,), dtype=np.float32),
             np.empty((0,), dtype=bool),
         )
 
-    adj = np.asarray(pairs, dtype=np.int64)
+    emin = np.minimum(u, v)
+    emax = np.maximum(u, v)
+    keys = (emin.astype(np.uint64) << np.uint64(32)) | emax.astype(np.uint64)
+    order = np.argsort(keys, kind="mergesort")
+    s_keys = keys[order]
+    s_fidx = fidx[order]
+
+    same = s_keys[:-1] == s_keys[1:]
+    p0 = s_fidx[:-1][same]
+    p1 = s_fidx[1:][same]
+    diff = p0 != p1
+    if not np.any(diff):
+        return (
+            np.empty((0, 2), dtype=np.int64),
+            np.empty((0,), dtype=np.float32),
+            np.empty((0,), dtype=bool),
+        )
+
+    adj = np.stack([p0[diff], p1[diff]], axis=1).astype(np.int64)
     dots = np.sum(normals[adj[:, 0]] * normals[adj[:, 1]], axis=1)
     dots = np.clip(dots, -1.0, 1.0)
     angles = np.arccos(dots).astype(np.float32)
@@ -264,44 +271,68 @@ def _cleanup_micro_islands(
     if n_faces == 0 or len(adj) == 0 or k <= 1:
         return out, 0
 
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
     areas = np.asarray(mesh.area_faces, dtype=np.float64)
-    nbrs: list[list[int]] = [[] for _ in range(n_faces)]
-    for u, v in adj:
-        nbrs[int(u)].append(int(v))
-        nbrs[int(v)].append(int(u))
+    label_area = np.bincount(np.clip(out, 0, k - 1), weights=areas, minlength=k).astype(np.float64)
 
-    label_area = np.zeros(k, dtype=np.float64)
-    for ci in range(k):
-        label_area[ci] = float(areas[out == ci].sum())
+    u = adj[:, 0]
+    v = adj[:, 1]
+    same_lbl = out[u] == out[v]
+    su, sv = u[same_lbl], v[same_lbl]
+    if len(su) == 0:
+        return out, 0
 
-    visited = np.zeros(n_faces, dtype=bool)
+    ones = np.ones(len(su) * 2, dtype=np.int8)
+    graph = csr_matrix(
+        (ones, (np.concatenate([su, sv]), np.concatenate([sv, su]))),
+        shape=(n_faces, n_faces),
+    )
+    n_comp, comp_id = connected_components(graph, directed=False)
+    comp_areas = np.bincount(comp_id, weights=areas, minlength=n_comp)
+
+    first_face = np.empty(n_comp, dtype=np.int64)
+    first_face[comp_id[::-1]] = np.arange(n_faces - 1, -1, -1)
+    comp_lbl = out[first_face]
+
+    diff_lbl = ~same_lbl
+    if not np.any(diff_lbl):
+        return out, 0
+    du, dv = u[diff_lbl], v[diff_lbl]
+    cu, cv = comp_id[du], comp_id[dv]
+    lu, lv = out[du], out[dv]
+
+    tiny_mask = (comp_areas < min_area_mm2) & (comp_areas < label_area[np.clip(comp_lbl, 0, k - 1)] * 0.35)
+    if not np.any(tiny_mask):
+        return out, 0
+
+    votes_by_comp: dict[int, dict[int, int]] = {}
+    t_u = tiny_mask[cu]
+    for cid, nb_l in zip(cu[t_u].tolist(), lv[t_u].tolist()):
+        d = votes_by_comp.setdefault(cid, {})
+        d[nb_l] = d.get(nb_l, 0) + 1
+    t_v = tiny_mask[cv]
+    for cid, nb_l in zip(cv[t_v].tolist(), lu[t_v].tolist()):
+        d = votes_by_comp.setdefault(cid, {})
+        d[nb_l] = d.get(nb_l, 0) + 1
+
+    comp_new_lbl = comp_lbl.copy()
     removed = 0
-    for start in range(n_faces):
-        if visited[start]:
+    for cid in np.where(tiny_mask)[0].tolist():
+        votes = votes_by_comp.get(cid)
+        if not votes:
             continue
-        lbl = int(out[start])
-        stack = [start]
-        comp: list[int] = []
-        visited[start] = True
-        votes: dict[int, int] = {}
-        while stack:
-            cur = stack.pop()
-            comp.append(cur)
-            for nb in nbrs[cur]:
-                nl = int(out[nb])
-                if nl == lbl:
-                    if not visited[nb]:
-                        visited[nb] = True
-                        stack.append(nb)
-                else:
-                    votes[nl] = votes.get(nl, 0) + 1
-        comp_area = float(areas[comp].sum())
-        if votes and comp_area < min_area_mm2 and comp_area < label_area[lbl] * 0.35:
+        lbl = int(comp_lbl[cid])
+        ca = float(comp_areas[cid])
+        if ca < label_area[lbl] * 0.35:
             best_lbl = max(votes.items(), key=lambda kv: kv[1])[0]
-            out[comp] = best_lbl
-            label_area[lbl] = max(0.0, label_area[lbl] - comp_area)
-            label_area[best_lbl] += comp_area
+            comp_new_lbl[cid] = best_lbl
+            label_area[lbl] = max(0.0, label_area[lbl] - ca)
+            label_area[best_lbl] += ca
             removed += 1
+    if removed > 0:
+        out = comp_new_lbl[comp_id].astype(np.int32)
     return out, removed
 
 
@@ -343,8 +374,9 @@ def _run_hunyuan_p3sam(mesh: trimesh.Trimesh, num_parts: int) -> np.ndarray | No
     ckpt = _find_p3sam_weight()
     if ckpt is None:
         return None
-    if str(p3sam_dir) not in sys.path:
-        sys.path.insert(0, str(p3sam_dir))
+    for path_entry in (p3sam_dir, p3sam_dir / "demo"):
+        if path_entry.exists() and str(path_entry) not in sys.path:
+            sys.path.insert(0, str(path_entry))
     try:
         from auto_mask import AutoMask  # type: ignore
 
@@ -514,7 +546,8 @@ def _run_sam2_multiview(
             return None
 
         mask_gen = _get_sam2_mask_generator(ckpt)
-        adj, _, _ = _compute_welded_face_adjacency(mesh)
+        adj_data = _compute_welded_face_adjacency(mesh)
+        adj = adj_data[0]
         if len(adj) == 0:
             return None
 
@@ -525,6 +558,10 @@ def _run_sam2_multiview(
         same_votes = np.zeros(len(adj), dtype=np.int32)
         diff_votes = np.zeros(len(adj), dtype=np.int32)
         use_cuda = torch is not None and torch.cuda.is_available()
+        print(
+            f"[SAM2] Rodando Meta SAM 2.1 Multi-Vista ({'CUDA' if use_cuda else 'CPU'}) em {n_faces} faces...",
+            flush=True,
+        )
 
         with torch.inference_mode():
             for view_axis in ("front", "back", "left", "right"):
@@ -558,6 +595,10 @@ def _run_sam2_multiview(
         if use_cuda:
             torch.cuda.empty_cache()
 
+        n_cut = int(np.sum(diff_votes > same_votes))
+        n_merge = int(np.sum(same_votes > diff_votes))
+        print(f"[SAM2] Votos semanticos concluidos: {n_cut} arestas de corte, {n_merge} arestas unidas.", flush=True)
+
         edge_mult = np.where(
             diff_votes > same_votes,
             0.22,
@@ -570,6 +611,7 @@ def _run_sam2_multiview(
             face_rgb,
             palette_hex,
             edge_mult=edge_mult,
+            precomputed_adj=adj_data,
         )
     except Exception as exc:
         print(f"[SAM2] Fallback para spectral_cuda: {exc}", flush=True)
@@ -582,6 +624,7 @@ def _run_spectral_cuda_segmentation(
     face_rgb: np.ndarray | None,
     palette_hex: list[str] | None = None,
     edge_mult: np.ndarray | None = None,
+    precomputed_adj: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, int, int]:
     """
     GPU-accelerated (RTX 3060 CUDA) concavity-aware + shadow-tolerant CIE-Lab mesh clustering
@@ -591,7 +634,7 @@ def _run_spectral_cuda_segmentation(
     n_faces = len(mesh.faces)
     centers = np.asarray(mesh.triangles_center, dtype=np.float32)
     normals = np.asarray(mesh.face_normals, dtype=np.float32)
-    adj, angles, is_concave = _compute_welded_face_adjacency(mesh)
+    adj, angles, is_concave = precomputed_adj if precomputed_adj is not None else _compute_welded_face_adjacency(mesh)
 
     c_min = centers.min(axis=0)
     c_span = np.maximum(centers.max(axis=0) - c_min, 1e-4)
@@ -821,17 +864,16 @@ async def segment_mesh(
     backend_used = chosen
     if chosen == "hunyuan_p3sam":
         labels = _run_hunyuan_p3sam(mesh, n_parts)
-        if labels is None:
-            backend_used = "spectral_cuda"
-    elif chosen == "sam2_multiview":
+        if labels is None and "sam2_multiview" in available:
+            print("[P3-SAM] Indisponivel -> usando SAM 2.1 Multi-Vista na GPU.", flush=True)
+            chosen = "sam2_multiview"
+    if labels is None and chosen == "sam2_multiview":
         sam2_res = _run_sam2_multiview(
             mesh, n_parts, face_rgb, parsed_palette if len(parsed_palette) >= 2 else None
         )
         if sam2_res is not None:
             labels, removed_islands, confidence_pct = sam2_res
             backend_used = "sam2_multiview"
-        else:
-            backend_used = "spectral_cuda"
 
     if labels is None:
         labels, removed_islands, confidence_pct = _run_spectral_cuda_segmentation(

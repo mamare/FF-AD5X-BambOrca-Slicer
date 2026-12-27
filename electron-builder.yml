@@ -17,6 +17,8 @@ extraResources:
     filter:
       - "**/*"
       - "!.venv/**"
+      - "!sam2_weights/**"
+      - "!Hunyuan3D-Part/**"
       - "!__pycache__/**"
 asar: true
 win:

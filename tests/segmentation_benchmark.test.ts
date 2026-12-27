@@ -707,11 +707,40 @@ describe('Segmentation (>= 80%) & AD5X Printability Guard (>= 96%) Benchmarks', 
     expect(builderYml).toContain('menuCategory: FF-AD5X BambOrca');
     expect(builderYml).toContain('createDesktopShortcut: always');
     expect(builderYml).toContain('include: build/installer.nsh');
+    expect(builderYml).toContain('!sam2_weights/**');
+    expect(builderYml).toContain('!Hunyuan3D-Part/**');
 
     const nsh = fs.readFileSync(path.resolve(process.cwd(), 'build/installer.nsh'), 'utf8');
     expect(nsh).toContain('customInstall');
     expect(nsh).toContain('customUnInstall');
     expect(nsh).toContain('$DESKTOP');
     expect(nsh).toContain('CreateDirectory');
+    expect(nsh).toContain('ShowInstDetails show');
+    expect(nsh).toContain('!ifdef BUILD_UNINSTALLER\n  ShowUninstDetails show');
+    expect(nsh).toContain('SetDetailsView show');
+    expect(nsh).toContain('SetDetailsPrint both');
+    expect(nsh).toContain('DetailPrint');
+    expect(nsh).toContain('Section "-PreserveAIWorkerData"');
+    expect(nsh).toContain('customUnInstallCheck');
+    expect(nsh).toContain('customUnInstallCheckCurrentUser');
+    expect(nsh).toContain('.venv');
+    expect(nsh).toContain('sam2_weights');
+    expect(nsh).toContain('Hunyuan3D-Part');
+    expect(nsh).toContain('RMDir "$boAiBackupDir"');
+    expect(nsh).not.toContain('RMDir /r "$boAiBackupDir"');
+
+    // Verify balanced NSIS block delimiters
+    const countMatches = (re: RegExp) => (nsh.match(re) ?? []).length;
+    expect(countMatches(/^\s*!macro\s+/gm)).toBe(countMatches(/^\s*!macroend\b/gm));
+    expect(countMatches(/^\s*Function\s+/gm)).toBe(countMatches(/^\s*FunctionEnd\b/gm));
+    expect(countMatches(/^\s*Section\s+/gm)).toBe(countMatches(/^\s*SectionEnd\b/gm));
+    expect(countMatches(/^\s*!(ifdef|ifndef|if)\s+/gm)).toBe(countMatches(/^\s*!endif\b/gm));
+    expect(countMatches(/^\s*\$\{(If|IfNot)\}\s+/gm)).toBe(countMatches(/^\s*\$\{EndIf\}\s*$/gm));
+
+    const serverPy = fs.readFileSync(path.resolve(process.cwd(), 'ai-segmenter/server.py'), 'utf8');
+    expect(serverPy).toContain('_p3sam_runtime_ready');
+    expect(serverPy).toContain('p3sam_dir / "demo"');
+    expect(serverPy).toContain('connected_components');
+    expect(serverPy).toContain('chosen = "sam2_multiview"');
   });
 });
