@@ -710,7 +710,7 @@ describe('Segmentation (>= 80%) & AD5X Printability Guard (>= 96%) Benchmarks', 
     expect(builderYml).toContain('!sam2_weights/**');
     expect(builderYml).toContain('!Hunyuan3D-Part/**');
 
-    const nsh = fs.readFileSync(path.resolve(process.cwd(), 'build/installer.nsh'), 'utf8');
+    const nsh = fs.readFileSync(path.resolve(process.cwd(), 'build/installer.nsh'), 'utf8').replace(/\r\n/g, '\n');
     expect(nsh).toContain('customInstall');
     expect(nsh).toContain('customUnInstall');
     expect(nsh).toContain('$DESKTOP');
