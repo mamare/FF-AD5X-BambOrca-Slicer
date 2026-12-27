@@ -737,6 +737,16 @@ describe('Segmentation (>= 80%) & AD5X Printability Guard (>= 96%) Benchmarks', 
     expect(countMatches(/^\s*!(ifdef|ifndef|if)\s+/gm)).toBe(countMatches(/^\s*!endif\b/gm));
     expect(countMatches(/^\s*\$\{(If|IfNot)\}\s+/gm)).toBe(countMatches(/^\s*\$\{EndIf\}\s*$/gm));
 
+    // Ensure no !macro is nested inside another !macro (makensis rejects nested macro definitions)
+    let macroDepth = 0;
+    for (const line of nsh.split('\n')) {
+      if (/^\s*!macro\s+/.test(line)) macroDepth++;
+      else if (/^\s*!macroend\b/.test(line)) macroDepth--;
+      expect(macroDepth).toBeGreaterThanOrEqual(0);
+      expect(macroDepth).toBeLessThanOrEqual(1);
+    }
+    expect(macroDepth).toBe(0);
+
     const serverPy = fs.readFileSync(path.resolve(process.cwd(), 'ai-segmenter/server.py'), 'utf8');
     expect(serverPy).toContain('_p3sam_runtime_ready');
     expect(serverPy).toContain('p3sam_dir / "demo"');

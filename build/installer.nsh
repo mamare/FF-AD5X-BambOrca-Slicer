@@ -261,43 +261,43 @@
     DetailPrint "Removendo versao anterior (se existir)..."
     bo_preserve_end:
   SectionEnd
-
-  !macro BO_HANDLE_UNINSTALL_RESULT PRINT_EXTRACT_MSG
-    ${If} ${Errors}
-      ClearErrors
-      DetailPrint `Uninstall was not successful. Not able to launch uninstaller!`
-    ${ElseIf} $R0 != 0
-      ${If} $boAiBackupDone == "1"
-        DetailPrint "Falha ao remover versao anterior. Restaurando pastas IA..."
-        Push "$boAiSourceDir\resources\ai-segmenter"
-        Call boRestoreAiToDir
-      ${EndIf}
-      MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0"
-      DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
-      SetErrorLevel 2
-      Quit
-    ${EndIf}
-    ${IfNot} ${Silent}
-      SetDetailsView show
-      SetDetailsPrint both
-    ${EndIf}
-    !if "${PRINT_EXTRACT_MSG}" == "1"
-      DetailPrint "Extraindo e copiando arquivos do ${PRODUCT_NAME} + OrcaSlicer C++ v2.5.4..."
-    !else
-      ${If} $installMode != "all"
-        DetailPrint "Extraindo e copiando arquivos do ${PRODUCT_NAME} + OrcaSlicer C++ v2.5.4..."
-      ${EndIf}
-    !endif
-  !macroend
-
-  !macro customUnInstallCheck
-    !insertmacro BO_HANDLE_UNINSTALL_RESULT "0"
-  !macroend
-
-  !macro customUnInstallCheckCurrentUser
-    !insertmacro BO_HANDLE_UNINSTALL_RESULT "1"
-  !macroend
 !endif
+!macroend
+
+!macro BO_HANDLE_UNINSTALL_RESULT PRINT_EXTRACT_MSG
+  ${If} ${Errors}
+    ClearErrors
+    DetailPrint `Uninstall was not successful. Not able to launch uninstaller!`
+  ${ElseIf} $R0 != 0
+    ${If} $boAiBackupDone == "1"
+      DetailPrint "Falha ao remover versao anterior. Restaurando pastas IA..."
+      Push "$boAiSourceDir\resources\ai-segmenter"
+      Call boRestoreAiToDir
+    ${EndIf}
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(uninstallFailed): $R0"
+    DetailPrint `Uninstall was not successful. Uninstaller error code: $R0.`
+    SetErrorLevel 2
+    Quit
+  ${EndIf}
+  ${IfNot} ${Silent}
+    SetDetailsView show
+    SetDetailsPrint both
+  ${EndIf}
+  !if "${PRINT_EXTRACT_MSG}" == "1"
+    DetailPrint "Extraindo e copiando arquivos do ${PRODUCT_NAME} + OrcaSlicer C++ v2.5.4..."
+  !else
+    ${If} $installMode != "all"
+      DetailPrint "Extraindo e copiando arquivos do ${PRODUCT_NAME} + OrcaSlicer C++ v2.5.4..."
+    ${EndIf}
+  !endif
+!macroend
+
+!macro customUnInstallCheck
+  !insertmacro BO_HANDLE_UNINSTALL_RESULT "0"
+!macroend
+
+!macro customUnInstallCheckCurrentUser
+  !insertmacro BO_HANDLE_UNINSTALL_RESULT "1"
 !macroend
 
 !macro customInstall
