@@ -8,25 +8,64 @@ echo.
 
 :FIND_PYTHON
 set "PY_CMD="
+py -3.12 --version >nul 2>&1
+if not errorlevel 1 set "PY_CMD=py -3.12"
+if defined PY_CMD goto :CHECK_ARCH
+py -3.11 --version >nul 2>&1
+if not errorlevel 1 set "PY_CMD=py -3.11"
+if defined PY_CMD goto :CHECK_ARCH
+py -3.13 --version >nul 2>&1
+if not errorlevel 1 set "PY_CMD=py -3.13"
+if defined PY_CMD goto :CHECK_ARCH
 python --version >nul 2>&1
 if not errorlevel 1 set "PY_CMD=python"
-if not defined PY_CMD py -3 --version >nul 2>&1
-if not defined PY_CMD if not errorlevel 1 set "PY_CMD=py -3"
+if defined PY_CMD goto :CHECK_ARCH
+py -3 --version >nul 2>&1
+if not errorlevel 1 set "PY_CMD=py -3"
 if not defined PY_CMD goto :NO_PYTHON
 
+:CHECK_ARCH
+echo Python detectado:
+%PY_CMD% --version
+%PY_CMD% -c "import struct, sys; sys.exit(0 if struct.calcsize('P')*8 == 64 else 1)"
+if errorlevel 1 goto :ERR_32BIT
+
 :CHECK_VENV
-if exist ".venv\Scripts\python.exe" goto :INSTALL_DEPS
+if exist ".venv\Scripts\python.exe" goto :INSTALL_TORCH
+echo.
 echo [1/5] Criando ambiente virtual Python em .venv ...
 %PY_CMD% -m venv ".venv"
 if errorlevel 1 goto :FAIL
 
-:INSTALL_DEPS
-echo [2/5] Atualizando pip e instalando PyTorch CUDA 12.1 para RTX 3060 12GB...
+:INSTALL_TORCH
+echo.
+echo [2/5] Atualizando pip e instalando PyTorch CUDA para RTX 3060 12GB...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip
 if errorlevel 1 goto :FAIL
-".venv\Scripts\python.exe" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-if errorlevel 1 goto :FAIL
 
+echo Tentando indice PyTorch CUDA 12.8...
+".venv\Scripts\python.exe" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+if not errorlevel 1 goto :TORCH_OK
+
+echo Tentando indice PyTorch CUDA 12.6...
+".venv\Scripts\python.exe" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+if not errorlevel 1 goto :TORCH_OK
+
+echo Tentando indice PyTorch CUDA 13.0...
+".venv\Scripts\python.exe" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+if not errorlevel 1 goto :TORCH_OK
+
+echo Tentando indice PyTorch CUDA 12.4...
+".venv\Scripts\python.exe" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+if not errorlevel 1 goto :TORCH_OK
+
+goto :FAIL_TORCH
+
+:TORCH_OK
+".venv\Scripts\python.exe" -c "import torch; print('PyTorch:', torch.__version__, '| CUDA:', torch.cuda.is_available(), '| GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+
+:INSTALL_REQS
+echo.
 echo [3/5] Instalando servidor FastAPI, Trimesh e Scikit-Learn...
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 goto :FAIL
@@ -67,8 +106,22 @@ pause
 exit /b 0
 
 :NO_PYTHON
-echo [ERRO] Python 3.10 ou 3.11 nao encontrado!
-echo Instale em https://www.python.org/downloads/ marcando "Add Python to PATH".
+echo [ERRO] Python 64-bit nao encontrado!
+echo Instale Python 3.12 64-bit em https://www.python.org/downloads/ marcando "Add Python to PATH".
+pause
+exit /b 1
+
+:ERR_32BIT
+echo [ERRO] O Python detectado e 32-bit!
+echo O PyTorch CUDA para RTX 3060 exige Python 64-bit (recomendado: Python 3.12 x64).
+pause
+exit /b 1
+
+:FAIL_TORCH
+echo.
+echo [ERRO] Nenhum indice PyTorch CUDA (cu128/cu126/cu130/cu124) encontrou wheels para sua versao do Python:
+".venv\Scripts\python.exe" --version
+echo Recomendado: instale Python 3.12 64-bit, apague a pasta .venv e rode este instalador novamente.
 pause
 exit /b 1
 

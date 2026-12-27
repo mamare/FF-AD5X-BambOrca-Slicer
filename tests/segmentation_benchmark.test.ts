@@ -692,6 +692,11 @@ describe('Segmentation (>= 80%) & AD5X Printability Guard (>= 96%) Benchmarks', 
       expect(/^\s*if\b.*\(\s*$/im.test(content)).toBe(false);
     }
 
+    const installBat = fs.readFileSync(path.resolve(process.cwd(), 'ai-segmenter/install_rtx3060.bat'), 'utf8');
+    expect(installBat).toContain('whl/cu128');
+    expect(installBat).toContain('whl/cu126');
+    expect(installBat).not.toContain('whl/cu121');
+
     const builderYml = fs.readFileSync(path.resolve(process.cwd(), 'electron-builder.yml'), 'utf8');
     expect(builderYml).toContain('menuCategory: FF-AD5X BambOrca');
     expect(builderYml).toContain('createDesktopShortcut: always');
