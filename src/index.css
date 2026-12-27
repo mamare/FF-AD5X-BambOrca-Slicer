@@ -1,1 +1,83 @@
 @import "tailwindcss";
+
+:root {
+  --bg-app: #16181c;
+  --bg-panel: #1e2127;
+  --bg-surface: #252932;
+  --bg-elevated: #2d323d;
+  --border-subtle: #313642;
+  --border-strong: #414857;
+  --text-primary: #eceff4;
+  --text-secondary: #9aa3b2;
+  --text-muted: #6c7586;
+  --accent: #00b36b;
+  --accent-hover: #00c978;
+  --accent-soft: rgba(0, 179, 107, 0.14);
+  --warning: #f59e0b;
+  --danger: #ef4444;
+  --info: #38bdf8;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  overflow: hidden;
+  user-select: none;
+}
+
+.font-mono-num {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Electron custom frameless drag regions */
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Slim dark CAD scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #353b47;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #4b5364;
+}
+
+/* Precision CAD range sliders */
+input[type='range'] {
+  accent-color: #00b36b;
+}
+
+input[type='number'],
+input[type='text'],
+input[type='password'],
+select,
+textarea {
+  user-select: text;
+}
