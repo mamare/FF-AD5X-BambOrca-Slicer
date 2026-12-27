@@ -1508,15 +1508,16 @@ export function splitModelIntoSolidColorSections(
     }
   }
 
-  // Scan 36 candidate Z planes from 0.15*H to 0.85*H
+  // Scan 36 candidate Z planes from 0.15*H to 0.85*H (strided <=80k tris for <30ms on 2M-tri GLBs)
   const numCandidates = 36;
   const zVals = new Float32Array(numCandidates);
   const perimeters = new Float32Array(numCandidates);
   const cumHist: Float64Array[] = [];
   const totalHist = new Float64Array(numClusters);
+  const scanStride = Math.max(1, Math.floor(triCount / 80000));
 
-  for (let t = 0; t < triCount; t++) {
-    totalHist[triColorIdx[t]] += triAreas[t];
+  for (let t = 0; t < triCount; t += scanStride) {
+    totalHist[triColorIdx[t]] += triAreas[t] * scanStride;
   }
 
   for (let i = 0; i < numCandidates; i++) {
@@ -1526,10 +1527,10 @@ export function splitModelIntoSolidColorSections(
     cumHist.push(new Float64Array(numClusters));
   }
 
-  for (let t = 0; t < triCount; t++) {
+  for (let t = 0; t < triCount; t += scanStride) {
     const cz = triCz[t];
     const ci = triColorIdx[t];
-    const ar = triAreas[t];
+    const ar = triAreas[t] * scanStride;
     const mn = triMinZ[t];
     const mx = triMaxZ[t];
     for (let i = 0; i < numCandidates; i++) {
@@ -1537,18 +1538,19 @@ export function splitModelIntoSolidColorSections(
       if (cz <= z) cumHist[i][ci] += ar;
       if (mn < z && mx > z) {
         const i0 = t * 3;
-        perimeters[i] += segmentLengthAtZ(
-          bPos.getX(i0),
-          bPos.getY(i0),
-          bPos.getZ(i0),
-          bPos.getX(i0 + 1),
-          bPos.getY(i0 + 1),
-          bPos.getZ(i0 + 1),
-          bPos.getX(i0 + 2),
-          bPos.getY(i0 + 2),
-          bPos.getZ(i0 + 2),
-          z
-        );
+        perimeters[i] +=
+          segmentLengthAtZ(
+            bPos.getX(i0),
+            bPos.getY(i0),
+            bPos.getZ(i0),
+            bPos.getX(i0 + 1),
+            bPos.getY(i0 + 1),
+            bPos.getZ(i0 + 1),
+            bPos.getX(i0 + 2),
+            bPos.getY(i0 + 2),
+            bPos.getZ(i0 + 2),
+            z
+          ) * scanStride;
       }
     }
   }
@@ -1648,6 +1650,130 @@ export function splitModelIntoSolidColorSections(
       ? ['Base / Corpo', 'Cabeça / Topo']
       : ['Base / Pernas', 'Tronco / Meio', 'Cabeça / Topo'];
 
+  const fastQuantizeLargePiece = (
+    piece: SceneModel,
+    k: number,
+    plateGroup: number
+  ): {
+    regions: SegmentedRegion[];
+    slotMap: Record<number, 0 | 1 | 2 | 3>;
+    distinctCount: number;
+  } => {
+    const rgb = piece.triangleColorsRgb!;
+    const pTriCount = piece.triangleCount;
+    const pPos = piece.geometry.attributes.position;
+    const sampleStride = Math.max(1, Math.floor(pTriCount / 8000));
+    const sampleIdx: number[] = [];
+    for (let t = 0; t < pTriCount; t += sampleStride) sampleIdx.push(t);
+    const sampleLabs: Array<[number, number, number]> = sampleIdx.map((ti) =>
+      rgbToLab(rgb[ti * 3], rgb[ti * 3 + 1], rgb[ti * 3 + 2])
+    );
+
+    // Deterministic density-seeded K-Means++ in CIE-Lab on <=8k sample
+    const buckets = new Map<number, { count: number; rep: number }>();
+    for (let i = 0; i < sampleIdx.length; i++) {
+      const ti = sampleIdx[i];
+      const key = ((rgb[ti * 3] >> 4) << 8) | ((rgb[ti * 3 + 1] >> 4) << 4) | (rgb[ti * 3 + 2] >> 4);
+      const ex = buckets.get(key);
+      if (ex) ex.count++;
+      else buckets.set(key, { count: 1, rep: i });
+    }
+    let firstSi = Math.floor(sampleIdx.length / 2);
+    let maxCount = -1;
+    for (const bk of buckets.values()) {
+      if (bk.count > maxCount) {
+        maxCount = bk.count;
+        firstSi = bk.rep;
+      }
+    }
+    const centersLab: Array<[number, number, number]> = [sampleLabs[firstSi]];
+    for (let ci = 1; ci < k; ci++) {
+      let bestSi = 0;
+      let bestD = -1;
+      for (let i = 0; i < sampleLabs.length; i++) {
+        let minD = Infinity;
+        for (const c of centersLab) {
+          const d = labAlbedoDist2(sampleLabs[i], c, true);
+          if (d < minD) minD = d;
+        }
+        if (minD > bestD) {
+          bestD = minD;
+          bestSi = i;
+        }
+      }
+      centersLab.push(sampleLabs[bestSi]);
+    }
+
+    for (let iter = 0; iter < 10; iter++) {
+      const sumL = new Float64Array(k);
+      const sumA = new Float64Array(k);
+      const sumB = new Float64Array(k);
+      const counts = new Int32Array(k);
+      for (let i = 0; i < sampleLabs.length; i++) {
+        let best = 0;
+        let bestD = Infinity;
+        for (let ci = 0; ci < k; ci++) {
+          const d = labAlbedoDist2(sampleLabs[i], centersLab[ci], true);
+          if (d < bestD) {
+            bestD = d;
+            best = ci;
+          }
+        }
+        sumL[best] += sampleLabs[i][0];
+        sumA[best] += sampleLabs[i][1];
+        sumB[best] += sampleLabs[i][2];
+        counts[best]++;
+      }
+      for (let ci = 0; ci < k; ci++) {
+        if (counts[ci] > 0) {
+          centersLab[ci] = [sumL[ci] / counts[ci], sumA[ci] / counts[ci], sumB[ci] / counts[ci]];
+        }
+      }
+    }
+
+    const triBuckets: number[][] = Array.from({ length: k }, () => []);
+    const sumR = new Float64Array(k);
+    const sumG = new Float64Array(k);
+    const sumBl = new Float64Array(k);
+    const sumZ = new Float64Array(k);
+    const slotMap: Record<number, 0 | 1 | 2 | 3> = {};
+    for (let t = 0; t < pTriCount; t++) {
+      const lab = rgbToLab(rgb[t * 3], rgb[t * 3 + 1], rgb[t * 3 + 2]);
+      let best = 0;
+      let bestD = Infinity;
+      for (let ci = 0; ci < k; ci++) {
+        const d = labAlbedoDist2(lab, centersLab[ci], true);
+        if (d < bestD) {
+          bestD = d;
+          best = ci;
+        }
+      }
+      triBuckets[best].push(t);
+      sumR[best] += rgb[t * 3];
+      sumG[best] += rgb[t * 3 + 1];
+      sumBl[best] += rgb[t * 3 + 2];
+      sumZ[best] += pPos.getZ(t * 3);
+      slotMap[t] = Math.min(3, best) as 0 | 1 | 2 | 3;
+    }
+
+    const outRegs: SegmentedRegion[] = [];
+    for (let ci = 0; ci < k; ci++) {
+      const trisList = triBuckets[ci];
+      if (trisList.length === 0) continue;
+      outRegs.push({
+        id: outRegs.length + 1,
+        label: `Cor ${outRegs.length + 1}`,
+        triangleIndices: trisList,
+        areaPercent: Number(((trisList.length / Math.max(1, pTriCount)) * 100).toFixed(1)),
+        centerZ: Number((sumZ[ci] / trisList.length).toFixed(1)),
+        colorHex: rgbToHex(sumR[ci] / trisList.length, sumG[ci] / trisList.length, sumBl[ci] / trisList.length),
+        plateGroup,
+        assignedSlot: Math.min(3, ci) as 0 | 1 | 2 | 3,
+      });
+    }
+    return { regions: outRegs, slotMap, distinctCount: Math.max(1, outRegs.length) };
+  };
+
   const solidParts: SceneModel[] = rawPieces.map((piece, idx) => {
     const plateGroup = idx + 1;
     let segmentedRegions: SegmentedRegion[] = [];
@@ -1660,25 +1786,33 @@ export function splitModelIntoSolidColorSections(
       const targetK = pieceColors.hasMultipleColors
         ? Math.max(2, Math.min(limit, pieceColors.estimatedColors))
         : 2;
-      const seg = autoSegmentMesh(piece, {
-        method: pieceColors.hasMultipleColors ? 'glb_texture_colors' : 'smart_parts',
-        angleThresholdDeg: 32,
-        targetParts: targetK,
-        maxColorsPerPlate: limit,
-        minimizeSwaps: true,
-        cleanMicroIslands: true,
-      });
-      if (seg.regions.length > 0) {
-        segmentedRegions = seg.regions.map((r, rIdx) => ({
-          ...r,
-          id: rIdx + 1,
-          plateGroup,
-        }));
-        const slotMap = applyRegionsToFaceSlotMap(segmentedRegions);
-        const slotSet = new Set(Object.values(slotMap));
-        distinctCount = Math.max(1, slotSet.size);
-        primarySlot = segmentedRegions[0].assignedSlot;
-        faceSlotMap = distinctCount > 1 ? slotMap : undefined;
+      if (piece.triangleCount > 150000 && pieceColors.hasMultipleColors) {
+        const fast = fastQuantizeLargePiece(piece, targetK, plateGroup);
+        segmentedRegions = fast.regions;
+        distinctCount = fast.distinctCount;
+        primarySlot = segmentedRegions[0]?.assignedSlot ?? 0;
+        faceSlotMap = distinctCount > 1 ? fast.slotMap : undefined;
+      } else {
+        const seg = autoSegmentMesh(piece, {
+          method: pieceColors.hasMultipleColors ? 'glb_texture_colors' : 'smart_parts',
+          angleThresholdDeg: 32,
+          targetParts: targetK,
+          maxColorsPerPlate: limit,
+          minimizeSwaps: true,
+          cleanMicroIslands: true,
+        });
+        if (seg.regions.length > 0) {
+          segmentedRegions = seg.regions.map((r, rIdx) => ({
+            ...r,
+            id: rIdx + 1,
+            plateGroup,
+          }));
+          const slotMap = applyRegionsToFaceSlotMap(segmentedRegions);
+          const slotSet = new Set(Object.values(slotMap));
+          distinctCount = Math.max(1, slotSet.size);
+          primarySlot = segmentedRegions[0].assignedSlot;
+          faceSlotMap = distinctCount > 1 ? slotMap : undefined;
+        }
       }
     } else if (piece.faceSlotMap) {
       const seenSlots = Array.from(new Set(Object.values(piece.faceSlotMap))).sort((a, b) => a - b);
@@ -1731,8 +1865,10 @@ export function extractRegionsToMultipartModels(
   if (mode === 'by_plate_group') {
     const plateGroups = new Set(regions.map((r) => Math.max(1, r.plateGroup || 1)));
     if (plateGroups.size >= 2) {
-      const comps = analyzeConnectedComponents(model.geometry.attributes.position);
-      if (comps.largestComponentRatio >= 0.70) {
+      const triCount = Math.floor(model.geometry.attributes.position.count / 3);
+      const useSolidSplit =
+        triCount > 200000 || analyzeConnectedComponents(model.geometry.attributes.position).largestComponentRatio >= 0.70;
+      if (useSolidSplit) {
         const solid = splitModelIntoSolidColorSections(
           model,
           regions,

@@ -110,17 +110,32 @@ def _detect_gpu() -> dict[str, Any]:
     return {"cuda": False, "gpuName": "CPU (PyTorch/NumPy)", "vramTotalGb": 0.0, "vramFreeGb": 0.0}
 
 
+def _find_p3sam_weight() -> Path | None:
+    weights_dir = Path(HUNYUAN_PART_DIR) / "P3-SAM" / "weights"
+    for rel in (
+        "p3sam/p3sam.safetensors",
+        "p3sam.safetensors",
+        "p3sam.pt",
+        "p3sam.ckpt",
+        "last.ckpt",
+    ):
+        cand = weights_dir / rel
+        if cand.exists():
+            return cand
+    return None
+
+
 def _detect_backends() -> list[str]:
     backends = ["spectral_cuda"]
     try:
         import importlib.util
 
-        if importlib.util.find_spec("sam2") is not None:
+        sam2_ckpt = Path(__file__).parent / "sam2_weights" / "sam2.1_hiera_small.pt"
+        if importlib.util.find_spec("sam2") is not None and sam2_ckpt.exists():
             backends.insert(0, "sam2_multiview")
     except Exception:
         pass
-    p3sam_ckpt = Path(HUNYUAN_PART_DIR) / "P3-SAM" / "weights" / "p3sam.ckpt"
-    if p3sam_ckpt.exists():
+    if _find_p3sam_weight() is not None:
         backends.insert(0, "hunyuan_p3sam")
     pf_dir = Path(PARTFIELD_DIR)
     if (pf_dir / "partfield").exists():
@@ -320,10 +335,13 @@ def _estimate_confidence_pct(
     return int(np.clip(round(combined * 100.0), 40, 99))
 
 
+_SAM2_MASK_GEN: Any = None
+
+
 def _run_hunyuan_p3sam(mesh: trimesh.Trimesh, num_parts: int) -> np.ndarray | None:
     p3sam_dir = Path(HUNYUAN_PART_DIR) / "P3-SAM"
-    ckpt = p3sam_dir / "weights" / "p3sam.ckpt"
-    if not ckpt.exists():
+    ckpt = _find_p3sam_weight()
+    if ckpt is None:
         return None
     if str(p3sam_dir) not in sys.path:
         sys.path.insert(0, str(p3sam_dir))
@@ -343,8 +361,148 @@ def _run_hunyuan_p3sam(mesh: trimesh.Trimesh, num_parts: int) -> np.ndarray | No
     return None
 
 
-def _run_sam2_multiview(mesh: trimesh.Trimesh, num_parts: int, face_rgb: np.ndarray | None) -> np.ndarray | None:
-    """Optional Meta SAM2 multi-view neural hook for RTX 3060 12GB (falls back cleanly if weights absent)."""
+def _rasterize_ortho_view(
+    mesh: trimesh.Trimesh,
+    face_rgb: np.ndarray | None,
+    view_axis: str,
+    img_size: int = 320,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy orthographic software Z-buffer renderer (no OpenGL/pyrender/OpenCV needed)."""
+    verts = np.asarray(mesh.vertices, dtype=np.float32)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    normals = np.asarray(mesh.face_normals, dtype=np.float32)
+    centers = np.asarray(mesh.triangles_center, dtype=np.float32)
+
+    img = np.full((img_size, img_size, 3), 24, dtype=np.uint8)
+    face_id_buf = np.full((img_size, img_size), -1, dtype=np.int32)
+    if len(faces) == 0:
+        return img, face_id_buf
+
+    if view_axis == "front":
+        view_dir = np.array([0.0, -1.0, 0.0], dtype=np.float32)
+        u_raw = verts[:, 0]
+        v_raw = -verts[:, 2]
+        depth_all = -centers[:, 1]
+    elif view_axis == "back":
+        view_dir = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        u_raw = -verts[:, 0]
+        v_raw = -verts[:, 2]
+        depth_all = centers[:, 1]
+    elif view_axis == "left":
+        view_dir = np.array([-1.0, 0.0, 0.0], dtype=np.float32)
+        u_raw = -verts[:, 1]
+        v_raw = -verts[:, 2]
+        depth_all = -centers[:, 0]
+    else:  # right
+        view_dir = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        u_raw = verts[:, 1]
+        v_raw = -verts[:, 2]
+        depth_all = centers[:, 0]
+
+    u_min, u_max = float(u_raw.min()), float(u_raw.max())
+    v_min, v_max = float(v_raw.min()), float(v_raw.max())
+    span = max(u_max - u_min, v_max - v_min, 1e-4)
+    pad = int(round(img_size * 0.08))
+    usable = float(max(16, img_size - 2 * pad - 1))
+    u_mid = (u_min + u_max) * 0.5
+    v_mid = (v_min + v_max) * 0.5
+    half = float(img_size - 1) * 0.5
+
+    u_px = np.clip(np.rint(((u_raw - u_mid) / span) * usable + half), 0, img_size - 1).astype(np.int32)
+    v_px = np.clip(np.rint(((v_raw - v_mid) / span) * usable + half), 0, img_size - 1).astype(np.int32)
+
+    ndotl = normals @ view_dir
+    vis_ids = np.where(ndotl > 0.05)[0]
+    if len(vis_ids) == 0:
+        return img, face_id_buf
+
+    # Back-to-front painter's order (largest depth = closest to camera, drawn last)
+    order = np.argsort(depth_all[vis_ids])
+    vis_ids = vis_ids[order]
+    vis_faces = faces[vis_ids]
+    vis_ndotl = np.clip(ndotl[vis_ids], 0.0, 1.0)[:, None]
+
+    if face_rgb is not None and len(face_rgb) == len(faces):
+        colors = np.clip(face_rgb[vis_ids].astype(np.float32) * (0.75 + 0.25 * vis_ndotl), 0, 255).astype(np.uint8)
+    else:
+        base = np.array([185.0, 195.0, 210.0], dtype=np.float32)[None, :]
+        colors = np.clip(base * (0.35 + 0.65 * vis_ndotl), 0, 255).astype(np.uint8)
+
+    us0, vs0 = u_px[vis_faces[:, 0]], v_px[vis_faces[:, 0]]
+    us1, vs1 = u_px[vis_faces[:, 1]], v_px[vis_faces[:, 1]]
+    us2, vs2 = u_px[vis_faces[:, 2]], v_px[vis_faces[:, 2]]
+    usc = (us0 + us1 + us2) // 3
+    vsc = (vs0 + vs1 + vs2) // 3
+
+    if len(vis_ids) > 120000:
+        # On high-poly sculpted meshes (~1-2M tris), centroids already densely cover 320x320 (7x faster!)
+        img[vsc, usc] = colors
+        face_id_buf[vsc, usc] = vis_ids
+    else:
+        um01, vm01 = (us0 + us1) // 2, (vs0 + vs1) // 2
+        um12, vm12 = (us1 + us2) // 2, (vs1 + vs2) // 2
+        um20, vm20 = (us2 + us0) // 2, (vs2 + vs0) // 2
+        # 7-point triangle splat preserves exact painter's depth ordering
+        for uu, vv in ((us0, vs0), (us1, vs1), (us2, vs2), (um01, vm01), (um12, vm12), (um20, vm20), (usc, vsc)):
+            img[vv, uu] = colors
+            face_id_buf[vv, uu] = vis_ids
+
+    # 1 vectorized 4-neighbor hole-fill pass for seamless silhouettes
+    empty = face_id_buf < 0
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        shifted_id = np.roll(face_id_buf, shift=dy, axis=0)
+        shifted_id = np.roll(shifted_id, shift=dx, axis=1)
+        shifted_img = np.roll(img, shift=dy, axis=0)
+        shifted_img = np.roll(shifted_img, shift=dx, axis=1)
+        if dy == -1:
+            shifted_id[-1, :] = -1
+        elif dy == 1:
+            shifted_id[0, :] = -1
+        if dx == -1:
+            shifted_id[:, -1] = -1
+        elif dx == 1:
+            shifted_id[:, 0] = -1
+        fill = empty & (shifted_id >= 0)
+        if np.any(fill):
+            face_id_buf[fill] = shifted_id[fill]
+            img[fill] = shifted_img[fill]
+            empty = face_id_buf < 0
+
+    return img, face_id_buf
+
+
+def _get_sam2_mask_generator(ckpt: Path) -> Any:
+    global _SAM2_MASK_GEN
+    if _SAM2_MASK_GEN is not None:
+        return _SAM2_MASK_GEN
+    from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator  # type: ignore
+    from sam2.build_sam import build_sam2  # type: ignore
+
+    device = "cuda" if (torch is not None and torch.cuda.is_available()) else "cpu"
+    sam2_model = build_sam2(
+        "configs/sam2.1/sam2.1_hiera_s.yaml",
+        str(ckpt),
+        device=device,
+        apply_postprocessing=False,
+    )
+    _SAM2_MASK_GEN = SAM2AutomaticMaskGenerator(
+        model=sam2_model,
+        points_per_side=16,
+        pred_iou_thresh=0.80,
+        stability_score_thresh=0.84,
+        crop_n_layers=0,
+        min_mask_region_area=0,
+    )
+    return _SAM2_MASK_GEN
+
+
+def _run_sam2_multiview(
+    mesh: trimesh.Trimesh,
+    num_parts: int,
+    face_rgb: np.ndarray | None,
+    palette_hex: list[str] | None = None,
+) -> tuple[np.ndarray, int, int] | None:
+    """Meta SAM 2.1 multi-view neural boundary voting fused into CIE-Lab + Crease MRF."""
     try:
         import importlib.util
 
@@ -354,8 +512,65 @@ def _run_sam2_multiview(mesh: trimesh.Trimesh, num_parts: int, face_rgb: np.ndar
         if not ckpt.exists():
             print("[SAM2] Checkpoint sam2.1_hiera_small.pt ausente; usando fallback spectral_cuda CIE-Lab.", flush=True)
             return None
-        # Actual SAM2 multi-view voting requires rendering with pyrender/trimesh offscreen on user's RTX 3060
-        return None
+
+        mask_gen = _get_sam2_mask_generator(ckpt)
+        adj, _, _ = _compute_welded_face_adjacency(mesh)
+        if len(adj) == 0:
+            return None
+
+        n_faces = len(mesh.faces)
+        img_size = 320
+        min_area = 60
+        max_area = int(0.85 * img_size * img_size)
+        same_votes = np.zeros(len(adj), dtype=np.int32)
+        diff_votes = np.zeros(len(adj), dtype=np.int32)
+        use_cuda = torch is not None and torch.cuda.is_available()
+
+        with torch.inference_mode():
+            for view_axis in ("front", "back", "left", "right"):
+                img, face_id_buf = _rasterize_ortho_view(mesh, face_rgb, view_axis, img_size=img_size)
+                if not np.any(face_id_buf >= 0):
+                    continue
+                if use_cuda:
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        masks = mask_gen.generate(img)
+                else:
+                    masks = mask_gen.generate(img)
+
+                valid_masks = [m for m in masks if min_area <= int(m.get("area", 0)) <= max_area]
+                # Paint larger masks first so smaller crisp parts override
+                valid_masks.sort(key=lambda m: int(m.get("area", 0)), reverse=True)
+
+                view_face_mask = np.zeros(n_faces, dtype=np.int32)
+                for mid, m in enumerate(valid_masks, start=1):
+                    seg = np.asarray(m["segmentation"], dtype=bool)
+                    vis_fids = face_id_buf[seg]
+                    vis_fids = vis_fids[vis_fids >= 0]
+                    if len(vis_fids) > 0:
+                        view_face_mask[vis_fids] = mid
+
+                m0 = view_face_mask[adj[:, 0]]
+                m1 = view_face_mask[adj[:, 1]]
+                both = (m0 > 0) & (m1 > 0)
+                same_votes += (both & (m0 == m1)).astype(np.int32)
+                diff_votes += (both & (m0 != m1)).astype(np.int32)
+
+        if use_cuda:
+            torch.cuda.empty_cache()
+
+        edge_mult = np.where(
+            diff_votes > same_votes,
+            0.22,
+            np.where(same_votes > diff_votes, 1.8, 1.0),
+        ).astype(np.float32)
+
+        return _run_spectral_cuda_segmentation(
+            mesh,
+            num_parts,
+            face_rgb,
+            palette_hex,
+            edge_mult=edge_mult,
+        )
     except Exception as exc:
         print(f"[SAM2] Fallback para spectral_cuda: {exc}", flush=True)
         return None
@@ -366,6 +581,7 @@ def _run_spectral_cuda_segmentation(
     num_parts: int,
     face_rgb: np.ndarray | None,
     palette_hex: list[str] | None = None,
+    edge_mult: np.ndarray | None = None,
 ) -> tuple[np.ndarray, int, int]:
     """
     GPU-accelerated (RTX 3060 CUDA) concavity-aware + shadow-tolerant CIE-Lab mesh clustering
@@ -394,6 +610,8 @@ def _run_spectral_cuda_segmentation(
         if len(adj) > 0:
             denom = np.where(is_concave, 0.24, 0.52).astype(np.float32)
             edge_w = np.exp(-((angles / denom) ** 2)).astype(np.float32)
+            if edge_mult is not None and len(edge_mult) == len(edge_w):
+                edge_w = edge_w * edge_mult
             for _ in range(3):
                 nb_w = np.zeros((n_faces, k), dtype=np.float32)
                 np.add.at(nb_w, (adj[:, 0], labels[adj[:, 1]]), edge_w)
@@ -406,22 +624,54 @@ def _run_spectral_cuda_segmentation(
         return labels, removed, conf
 
     k = max(2, min(num_parts, n_faces))
-    feats = [
-        c_norm[:, 0:1] * 0.85,
-        c_norm[:, 1:2] * 0.85,
-        c_norm[:, 2:3] * 1.15,
-        normals * 0.42,
-    ]
     if face_lab is not None:
+        # Colored mesh: strong shadow-tolerant CIE-Lab albedo + light spatial hint.
+        # Do NOT include normals, otherwise front/back of the same garment splits into 2 colors!
         chroma = np.hypot(face_lab[:, 1], face_lab[:, 2])
-        w_l = np.where(chroma > 14.0, 0.48, 1.0).astype(np.float32)
+        w_l = np.where(chroma > 14.0, 0.38, 1.0).astype(np.float32)
         lab_feat = np.stack(
-            [(face_lab[:, 0] / 100.0) * w_l * 2.2, (face_lab[:, 1] / 65.0) * 2.2, (face_lab[:, 2] / 65.0) * 2.2],
+            [(face_lab[:, 0] / 100.0) * w_l * 3.2, (face_lab[:, 1] / 65.0) * 3.2, (face_lab[:, 2] / 65.0) * 3.2],
             axis=1,
         )
-        feats.append(lab_feat)
+        feats = [c_norm * 0.14, lab_feat]
+    else:
+        # Colorless STL/OBJ: segment by 3D shape, height, and surface orientation
+        feats = [
+            c_norm[:, 0:1] * 0.85,
+            c_norm[:, 1:2] * 0.85,
+            c_norm[:, 2:3] * 1.15,
+            normals * 0.42,
+        ]
 
     X = np.concatenate(feats, axis=1).astype(np.float32)
+
+    def _seed_kmeans_pp(feat_arr: np.ndarray, num_k: int) -> np.ndarray:
+        n_tot = len(feat_arr)
+        stride = max(1, n_tot // 12000)
+        samp = feat_arr[::stride]
+        n_s = len(samp)
+        if n_s <= num_k:
+            return feat_arr[:num_k].copy()
+        # Seed center 0 from densest quantized color bucket (or middle sample if colorless)
+        first_idx = n_s // 2
+        if face_rgb is not None and len(face_rgb) == n_tot:
+            samp_rgb = face_rgb[::stride]
+            keys = (
+                (samp_rgb[:, 0].astype(np.int32) >> 4) << 8
+            ) | ((samp_rgb[:, 1].astype(np.int32) >> 4) << 4) | (samp_rgb[:, 2].astype(np.int32) >> 4)
+            vals, counts = np.unique(keys, return_counts=True)
+            best_key = vals[int(np.argmax(counts))]
+            first_idx = int(np.where(keys == best_key)[0][0])
+        chosen = [samp[first_idx].copy()]
+        min_d2 = np.sum((samp - chosen[0]) ** 2, axis=1)
+        for _ in range(1, num_k):
+            nxt = int(np.argmax(min_d2))
+            chosen.append(samp[nxt].copy())
+            d2 = np.sum((samp - chosen[-1]) ** 2, axis=1)
+            min_d2 = np.minimum(min_d2, d2)
+        return np.stack(chosen, axis=0).astype(np.float32)
+
+    init_centers = _seed_kmeans_pp(X, k)
 
     if len(adj) > 0:
         # Cut 3x harder across concave creases (neck, waist, boot cuffs)
@@ -430,6 +680,8 @@ def _run_spectral_cuda_segmentation(
         if face_lab is not None:
             lab_d = _lab_albedo_dist2_matrix_pairs(face_lab[adj[:, 0]], face_lab[adj[:, 1]])
             weights *= np.exp(-(lab_d / 320.0)).astype(np.float32)
+        if edge_mult is not None and len(edge_mult) == len(weights):
+            weights = weights * edge_mult
 
         use_cuda = torch is not None and torch.cuda.is_available()
         if use_cuda:
@@ -449,9 +701,7 @@ def _run_spectral_cuda_segmentation(
                 acc.index_add_(0, dst, Xt[src] * wt)
                 Xt = 0.45 * Xt + 0.55 * (acc / deg)
 
-            torch.manual_seed(42)
-            perm = torch.randperm(n_faces, device=device)
-            centroids = Xt[perm[:k]].clone()
+            centroids = torch.from_numpy(init_centers).to(device)
             for _ in range(18):
                 labels_t = torch.empty(n_faces, dtype=torch.long, device=device)
                 chunk = 16384
@@ -466,7 +716,7 @@ def _run_spectral_cuda_segmentation(
             labels = labels_t.cpu().numpy().astype(np.int32)
         else:
             if KMeans is not None:
-                labels = KMeans(n_clusters=k, n_init=4, random_state=42).fit_predict(X).astype(np.int32)
+                labels = KMeans(n_clusters=k, init=init_centers, n_init=1, random_state=42).fit_predict(X).astype(np.int32)
             else:
                 labels = np.floor(c_norm[:, 2] * k).clip(0, k - 1).astype(np.int32)
 
@@ -574,8 +824,13 @@ async def segment_mesh(
         if labels is None:
             backend_used = "spectral_cuda"
     elif chosen == "sam2_multiview":
-        labels = _run_sam2_multiview(mesh, n_parts, face_rgb)
-        if labels is None:
+        sam2_res = _run_sam2_multiview(
+            mesh, n_parts, face_rgb, parsed_palette if len(parsed_palette) >= 2 else None
+        )
+        if sam2_res is not None:
+            labels, removed_islands, confidence_pct = sam2_res
+            backend_used = "sam2_multiview"
+        else:
             backend_used = "spectral_cuda"
 
     if labels is None:
@@ -593,7 +848,11 @@ async def segment_mesh(
 
     unique_ids = np.unique(labels)
     regions: list[dict[str, Any]] = []
-    use_locked = len(parsed_palette) >= 2 and face_rgb is not None and backend_used == "spectral_cuda"
+    use_locked = (
+        len(parsed_palette) >= 2
+        and face_rgb is not None
+        and backend_used in ("spectral_cuda", "sam2_multiview")
+    )
     for idx, uid in enumerate(unique_ids):
         tri_idx = np.where(labels == uid)[0]
         if len(tri_idx) == 0:

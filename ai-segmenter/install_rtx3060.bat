@@ -81,8 +81,8 @@ git --version >nul 2>&1
 if errorlevel 1 echo [AVISO] Git nao encontrado - pulando Hunyuan3D-Part P3-SAM.
 if errorlevel 1 goto :ASK_SAM2
 if not exist "Hunyuan3D-Part" git clone https://github.com/Tencent-Hunyuan/Hunyuan3D-Part.git
-echo Baixando checkpoint p3sam.ckpt do HuggingFace...
-".venv\Scripts\python.exe" -c "from huggingface_hub import hf_hub_download; import os; os.makedirs('Hunyuan3D-Part/P3-SAM/weights', exist_ok=True); hf_hub_download('tencent/Hunyuan3D-Part', 'p3sam.ckpt', local_dir='Hunyuan3D-Part/P3-SAM/weights')"
+echo Baixando checkpoint P3-SAM safetensors do HuggingFace...
+".venv\Scripts\python.exe" download_p3sam.py
 
 :ASK_SAM2
 echo.
@@ -94,6 +94,8 @@ git --version >nul 2>&1
 if errorlevel 1 echo [AVISO] Git nao encontrado - pulando Meta SAM2.
 if errorlevel 1 goto :START_SERVER
 ".venv\Scripts\python.exe" -m pip install git+https://github.com/facebookresearch/sam2.git
+echo Baixando checkpoint SAM2.1 (sam2.1_hiera_small.pt, ~184MB)...
+".venv\Scripts\python.exe" download_sam2.py
 
 :START_SERVER
 echo.

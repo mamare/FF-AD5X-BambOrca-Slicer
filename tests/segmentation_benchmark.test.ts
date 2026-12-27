@@ -697,6 +697,12 @@ describe('Segmentation (>= 80%) & AD5X Printability Guard (>= 96%) Benchmarks', 
     expect(installBat).toContain('whl/cu126');
     expect(installBat).not.toContain('whl/cu121');
 
+    const p3samDownloader = fs.readFileSync(path.resolve(process.cwd(), 'ai-segmenter/download_p3sam.py'), 'utf8');
+    expect(p3samDownloader).toContain('p3sam/p3sam.safetensors');
+
+    const sam2Downloader = fs.readFileSync(path.resolve(process.cwd(), 'ai-segmenter/download_sam2.py'), 'utf8');
+    expect(sam2Downloader).toContain('sam2.1_hiera_small.pt');
+
     const builderYml = fs.readFileSync(path.resolve(process.cwd(), 'electron-builder.yml'), 'utf8');
     expect(builderYml).toContain('menuCategory: FF-AD5X BambOrca');
     expect(builderYml).toContain('createDesktopShortcut: always');
