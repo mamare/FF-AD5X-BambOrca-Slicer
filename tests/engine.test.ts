@@ -1,12 +1,20 @@
 import { describe, expect, test } from 'bun:test';
+import fs from 'node:fs';
+import path from 'node:path';
 import JSZip from 'jszip';
 import * as THREE from 'three';
 import {
   buildOrcaProfileBundle,
   buildRealOrcaCliProfileFiles,
   createDefaultFlushSettings,
+  createDefaultSlotsForNozzle,
   DEFAULT_IFS_SLOTS,
+  getCalibrationDefaults,
+  getMaterialPresetForNozzle,
+  getProcessPresetsForNozzle,
   PROCESS_PRESETS,
+  SUPPORTED_NOZZLES,
+  validateIfsCompatibility,
 } from '../src/data/ad5xPresets';
 import { parseOrcaGcodeToSliceResult } from '../src/engine/gcodeParser';
 import {
@@ -600,5 +608,105 @@ G1 X100 Y100 E0.60 F15000
     expect(ply[face0Off + 13]).toBe(24);
     expect(ply[face0Off + 14]).toBe(24);
     expect(ply[face0Off + 15]).toBe(28);
+  });
+
+  test('dual-nozzle 0.25mm and 0.40mm presets, defaults, and safety guards are properly isolated', () => {
+    expect([...SUPPORTED_NOZZLES]).toEqual([0.25, 0.4]);
+
+    const presets025 = Object.values(getProcessPresetsForNozzle(0.25));
+    const presets04 = Object.values(getProcessPresetsForNozzle(0.4));
+    expect(presets025.length).toBe(4);
+    expect(presets04.length).toBe(4);
+    for (const p of presets025) {
+      expect(p.layerHeight).toBeLessThanOrEqual(0.14);
+      expect(p.firstLayerHeight).toBeLessThanOrEqual(0.16);
+    }
+
+    const petg025 = getMaterialPresetForNozzle('PETG', 0.25);
+    const petg04 = getMaterialPresetForNozzle('PETG', 0.4);
+    expect(petg025.maxVolumetricSpeed).toBeLessThanOrEqual(5);
+    expect(petg025.pressureAdvance).toBeGreaterThanOrEqual(0.08);
+    expect(petg025.pressureAdvance).toBeGreaterThan(petg04.pressureAdvance);
+
+    const paDefaults = getCalibrationDefaults('pressure_advance', 0.25, 'PETG');
+    expect(paDefaults.startValue).toBeGreaterThanOrEqual(0.03);
+    expect(paDefaults.endValue).toBeGreaterThanOrEqual(0.15);
+
+    const mvsDefaults = getCalibrationDefaults('max_volumetric', 0.25, 'PETG');
+    expect(mvsDefaults.endValue).toBeLessThanOrEqual(12);
+
+    const slots025 = createDefaultSlotsForNozzle(0.25);
+    const flush025 = createDefaultFlushSettings(slots025, 'stock');
+    const badSlots = slots025.map((s, idx) =>
+      idx === 0
+        ? { ...s, material: 'PLA-CF' as const, maxVolumetricSpeed: 14 }
+        : s
+    );
+    const warnings = validateIfsCompatibility(
+      badSlots,
+      [0],
+      0.25,
+      'stock',
+      { ...presets025[0], layerHeight: 0.2 },
+      flush025
+    );
+    const codes = warnings.map((w) => w.code);
+    expect(codes).toContain('AD5X_025_ABRASIVE_CLOG');
+    expect(codes).toContain('AD5X_025_LAYER_HEIGHT');
+    expect(codes).toContain('AD5X_025_HIGH_MVS');
+  });
+
+  test('buildRealOrcaCliProfileFiles emits 0.25mm limits and PETG cooling settings', () => {
+    const slots025 = createDefaultSlotsForNozzle(0.25);
+    const flush025 = createDefaultFlushSettings(slots025, 'stock');
+    const proc025 = Object.values(getProcessPresetsForNozzle(0.25))[0];
+    const files = buildRealOrcaCliProfileFiles({
+      nozzleSize: 0.25,
+      plateType: 'textured_pei',
+      firmwareMode: 'stock',
+      process: proc025,
+      slots: slots025,
+      flush: flush025,
+    });
+    const machine = JSON.parse(files.machineJson);
+    const proc = JSON.parse(files.processJson);
+    const filament0 = JSON.parse(files.filamentJsons[0]);
+    expect(machine.nozzle_diameter).toEqual(['0.25']);
+    expect(machine.machine_max_speed_e).toEqual(['30']);
+    expect(machine.max_layer_height).toEqual(['0.16']);
+    expect(machine.wipe).toEqual(['1']);
+    expect(machine.z_hop_types).toEqual(['Auto Lift']);
+    expect(proc.initial_layer_line_width).toBe('0.3');
+    expect(proc.top_surface_line_width).toBe('0.28');
+    expect(filament0.close_fan_the_first_x_layers).toEqual(['3']);
+    expect(filament0.overhang_fan_speed).toEqual(['75']);
+  });
+
+  test('profiles/nozzles-04-025 contains valid JSON configs and calibration ledger for 0.25 and 0.40', () => {
+    const baseDir = path.resolve(import.meta.dir, '..', 'profiles', 'nozzles-04-025');
+    const collectJson = (dir: string): string[] => {
+      const out: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) out.push(...collectJson(full));
+        else if (entry.name.endsWith('.json')) out.push(full);
+      }
+      return out;
+    };
+    const jsonFiles = collectJson(baseDir);
+    expect(jsonFiles.length).toBeGreaterThanOrEqual(9);
+    for (const file of jsonFiles) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
+      expect(parsed).toBeDefined();
+    }
+
+    const log = JSON.parse(
+      fs.readFileSync(path.join(baseDir, 'calibration-log.json'), 'utf-8')
+    );
+    expect(log.nozzles['0.25']).toBeDefined();
+    expect(log.nozzles['0.40']).toBeDefined();
+    expect(log.steps.printer_autocalib).toBe('done');
+    expect(log.firmware).toBe('stock');
+    expect(log.buildPlate).toBe('textured_pei');
   });
 });

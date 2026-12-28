@@ -15,7 +15,12 @@ import {
   Wrench,
 } from 'lucide-react';
 import { useState } from 'react';
-import { BUILD_PLATES, MATERIAL_PRESETS, PROCESS_PRESETS } from '../data/ad5xPresets';
+import {
+  BUILD_PLATES,
+  getMaterialPresetForNozzle,
+  getProcessPresetsForNozzle,
+  SUPPORTED_NOZZLES,
+} from '../data/ad5xPresets';
 import type {
   BrimType,
   BuildPlateType,
@@ -119,7 +124,7 @@ export function PrepareSidebar({
             Impressora & Motor C++
           </span>
           <span className="text-[10px] font-mono-num text-[#00c978] bg-[#00b36b]/15 px-1.5 py-0.5 rounded">
-            220×220×220 CoreXY
+            0.25 / 0.40 mm
           </span>
         </div>
 
@@ -133,10 +138,11 @@ export function PrepareSidebar({
             onChange={(e) => onNozzleSizeChange(Number(e.target.value) as NozzleSize)}
             className="col-span-2 bg-[#14161a] border border-[#313642] rounded px-2 py-1.5 text-[12px] font-mono-num text-white cursor-pointer"
           >
-            <option value={0.25}>0.25 mm</option>
-            <option value={0.4}>0.40 mm</option>
-            <option value={0.6}>0.60 mm</option>
-            <option value={0.8}>0.80 mm</option>
+            {SUPPORTED_NOZZLES.map((size) => (
+              <option key={size} value={size}>
+                {size.toFixed(2)} mm
+              </option>
+            ))}
           </select>
         </div>
 
@@ -222,7 +228,7 @@ export function PrepareSidebar({
                       value={slot.material}
                       onChange={(e) => {
                         const mat = e.target.value as FilamentMaterial;
-                        const preset = MATERIAL_PRESETS[mat];
+                        const preset = getMaterialPresetForNozzle(mat, nozzleSize);
                         onUpdateSlot(slot.toolIndex, {
                           ...preset,
                           name: `${mat} Canal ${slot.slotId}`,
@@ -507,7 +513,7 @@ export function PrepareSidebar({
             onChange={(e) => onSelectProcessPreset(e.target.value)}
             className="w-full bg-[#14161a] border border-[#313642] rounded px-2.5 py-1.5 text-[11px] font-medium text-white cursor-pointer"
           >
-            {Object.keys(PROCESS_PRESETS).map((name) => (
+            {Object.keys(getProcessPresetsForNozzle(nozzleSize)).map((name) => (
               <option key={name} value={name}>
                 {name}
               </option>

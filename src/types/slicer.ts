@@ -2,7 +2,7 @@ import type * as THREE from 'three';
 
 export type AppTab = 'prepare' | 'preview' | 'calibration' | 'device';
 export type FirmwareMode = 'stock' | 'zmod_quickswap';
-export type NozzleSize = 0.25 | 0.4 | 0.6 | 0.8;
+export type NozzleSize = 0.25 | 0.4;
 export type BuildPlateType = 'textured_pei' | 'smooth_pei' | 'cool_plate';
 export type FilamentMaterial =
   | 'PLA'

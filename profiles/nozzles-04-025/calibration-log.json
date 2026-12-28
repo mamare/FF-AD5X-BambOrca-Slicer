@@ -1,0 +1,111 @@
+{
+  "schemaVersion": "1.0.0",
+  "branch": "feat/nozzles-04-025",
+  "printer": "Flashforge AD5X",
+  "firmware": "stock",
+  "buildPlate": "textured_pei",
+  "activeCalibration": {
+    "nozzleMm": 0.25,
+    "material": "PETG",
+    "brand": "",
+    "variant": "",
+    "color": "",
+    "dryConfirmed": false
+  },
+  "steps": {
+    "printer_autocalib": "done",
+    "nozzle_size_on_screen": "pending",
+    "first_layer_z_offset": "pending",
+    "temp_tower": "pending",
+    "flow_pass1": "pending",
+    "flow_pass2": "pending",
+    "pressure_advance": "pending",
+    "max_volumetric": "pending",
+    "retraction": "pending"
+  },
+  "nozzles": {
+    "0.25": {
+      "status": "calibrating",
+      "material": "PETG",
+      "baseline": {
+        "layerHeightMm": 0.12,
+        "firstLayerHeightMm": 0.15,
+        "lineWidthMm": 0.26,
+        "outerWallLineWidthMm": 0.25,
+        "innerWallLineWidthMm": 0.30,
+        "initialLayerLineWidthMm": 0.30,
+        "nozzleTempC": 245,
+        "firstLayerNozzleTempC": 250,
+        "bedTempC": 75,
+        "flowRatio": 0.96,
+        "pressureAdvance": 0.10,
+        "maxVolumetricSpeedMm3s": 4.5,
+        "retractionLengthMm": 0.8,
+        "retractionSpeedMmS": 40,
+        "closeFanFirstLayers": 3,
+        "fanMinPercent": 25,
+        "fanMaxPercent": 45,
+        "overhangFanPercent": 75,
+        "firstLayerSpeedMmS": 25,
+        "outerWallSpeedMmS": 60,
+        "innerWallSpeedMmS": 110,
+        "normalAccelMmS2": 5000,
+        "outerWallAccelMmS2": 2500
+      },
+      "calibrated": {
+        "zOffsetDeltaMm": null,
+        "nozzleTempC": null,
+        "firstLayerNozzleTempC": null,
+        "bedTempC": null,
+        "flowRatioPass1": null,
+        "flowRatioFinal": null,
+        "pressureAdvance": null,
+        "maxVolumetricSpeedMeasuredMm3s": null,
+        "maxVolumetricSpeedSafeMm3s": null,
+        "retractionLengthMm": null,
+        "retractionSpeedMmS": null,
+        "notes": "Autocalibração feita na própria impressora. Pronto para o Passo 1 (1ª camada 60x60x0.15mm)."
+      }
+    },
+    "0.40": {
+      "status": "baseline_ready",
+      "material": "PETG",
+      "baseline": {
+        "layerHeightMm": 0.20,
+        "firstLayerHeightMm": 0.24,
+        "lineWidthMm": 0.42,
+        "nozzleTempC": 245,
+        "firstLayerNozzleTempC": 250,
+        "bedTempC": 75,
+        "flowRatio": 0.95,
+        "pressureAdvance": 0.048,
+        "maxVolumetricSpeedMm3s": 14.0,
+        "retractionLengthMm": 0.8,
+        "retractionSpeedMmS": 40,
+        "closeFanFirstLayers": 3,
+        "fanMinPercent": 30,
+        "fanMaxPercent": 50,
+        "overhangFanPercent": 80,
+        "firstLayerSpeedMmS": 50,
+        "outerWallSpeedMmS": 160,
+        "innerWallSpeedMmS": 240,
+        "normalAccelMmS2": 10000,
+        "outerWallAccelMmS2": 5000
+      },
+      "calibrated": {
+        "zOffsetDeltaMm": null,
+        "nozzleTempC": null,
+        "firstLayerNozzleTempC": null,
+        "bedTempC": null,
+        "flowRatioPass1": null,
+        "flowRatioFinal": null,
+        "pressureAdvance": null,
+        "maxVolumetricSpeedMeasuredMm3s": null,
+        "maxVolumetricSpeedSafeMm3s": null,
+        "retractionLengthMm": null,
+        "retractionSpeedMmS": null,
+        "notes": "Perfil base de referência para retorno rápido ao bico 0.40 mm."
+      }
+    }
+  }
+}

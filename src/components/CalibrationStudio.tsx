@@ -1,5 +1,6 @@
 import {
   Activity,
+  AlertTriangle,
   Calculator,
   CheckCircle2,
   Droplets,
@@ -10,10 +11,12 @@ import {
   Ruler,
   Waves,
 } from 'lucide-react';
-import { useState } from 'react';
-import type { CalibrationType, FlushSettings, IfsSlot } from '../types/slicer';
+import { useEffect, useState } from 'react';
+import { getCalibrationDefaults } from '../data/ad5xPresets';
+import type { CalibrationType, FlushSettings, IfsSlot, NozzleSize } from '../types/slicer';
 
 interface CalibrationStudioProps {
+  nozzleSize: NozzleSize;
   slots: IfsSlot[];
   flush: FlushSettings;
   onGenerateAndSlice: (
@@ -35,11 +38,7 @@ interface CalibSpec {
   title: string;
   subtitle: string;
   icon: typeof Flame;
-  defaultStart: number;
-  defaultEnd: number;
-  defaultStep: number;
   unit: string;
-  tip: string;
 }
 
 const CALIB_SPECS: CalibSpec[] = [
@@ -48,92 +47,61 @@ const CALIB_SPECS: CalibSpec[] = [
     title: 'Torre de Temperatura',
     subtitle: 'Define a temperatura ideal de ponte, brilho e adesão entre camadas no hotend 300 °C.',
     icon: Flame,
-    defaultStart: 230,
-    defaultEnd: 195,
-    defaultStep: 5,
     unit: '°C',
-    tip: 'Para HS-PLA na AD5X comece em 230→195 °C; para PETG use 260→225 °C.',
   },
   {
     id: 'flow_pass1',
     title: 'Taxa de Fluxo — Pass 1 (Grosso)',
     subtitle: 'Gera 9 placas estilo OrcaSlicer (-20% a +20%) para calibrar superfície superior lisa.',
     icon: Waves,
-    defaultStart: -20,
-    defaultEnd: 20,
-    defaultStep: 5,
     unit: '%',
-    tip: 'Escolha a placa mais lisa ao toque sem falhas entre linhas e digite o valor na calculadora.',
   },
   {
     id: 'flow_pass2',
     title: 'Taxa de Fluxo — Pass 2 (Fino)',
     subtitle: 'Refinamento fino (-9% a 0% ou 0% a +9%) após aplicar o resultado do Pass 1.',
     icon: Waves,
-    defaultStart: -9,
-    defaultEnd: 0,
-    defaultStep: 1,
     unit: '%',
-    tip: 'Use após o Pass 1 para obter tolerância dimensional ±0.1 mm na AD5X.',
   },
   {
     id: 'pressure_advance',
     title: 'Pressure Advance (PA / K)',
-    subtitle: 'Elimina cantos arredondados e falhas na costura em altas acelerações CoreXY (10–20k mm/s²).',
+    subtitle: 'Elimina cantos arredondados e falhas na costura em altas acelerações CoreXY.',
     icon: Activity,
-    defaultStart: 0.0,
-    defaultEnd: 0.08,
-    defaultStep: 0.01,
     unit: 'K',
-    tip: 'Na AD5X Direct Drive, PLA normalmente fica entre 0.028 e 0.042; PETG entre 0.045 e 0.065.',
   },
   {
     id: 'retraction',
     title: 'Torre de Retração (Direct Drive)',
     subtitle: 'Testa distância de retração por faixa de altura para eliminar teias (stringing).',
     icon: MoveVertical,
-    defaultStart: 0.2,
-    defaultEnd: 1.6,
-    defaultStep: 0.2,
     unit: 'mm',
-    tip: 'Evite retração > 1.8 mm no extrusor Direct Drive da AD5X para não causar entupimento.',
   },
   {
     id: 'max_volumetric',
     title: 'Fluxo Volumétrico Máximo (MVS)',
-    subtitle: 'Descobre o limite real em mm³/s do hotend 300 °C antes de sub-extrusão em alta velocidade.',
+    subtitle: 'Descobre o limite real em mm³/s antes de sub-extrusão ou cliques no extrusor.',
     icon: Gauge,
-    defaultStart: 8,
-    defaultEnd: 28,
-    defaultStep: 2,
     unit: 'mm³/s',
-    tip: 'Meça com paquímetro a altura (mm) onde começa falha na parede e multiplique com segurança de 90%.',
   },
   {
     id: 'vfa_tolerance',
     title: 'VFA & Tolerância CoreXY',
-    subtitle: 'Varredura de 60 a 300 mm/s para encontrar velocidades sem artefatos verticais (ghosting) + folga.',
+    subtitle: 'Varredura de velocidade para encontrar paredes limpas sem artefatos verticais (ghosting).',
     icon: Ruler,
-    defaultStart: 60,
-    defaultEnd: 280,
-    defaultStep: 30,
     unit: 'mm/s',
-    tip: 'A AD5X CoreXY costuma apresentar paredes mais limpas entre 140–220 mm/s.',
   },
   {
     id: 'ifs_flush',
     title: 'Escada de Purga IFS (Anti-Poop)',
     subtitle: 'Exclusivo AD5X: testa 6 volumes de purga entre 2 canais IFS para zerar contaminação gastando o mínimo.',
     icon: Droplets,
-    defaultStart: 80,
-    defaultEnd: 430,
-    defaultStep: 70,
     unit: 'mm³',
-    tip: 'Teste Preto → Branco (pior caso). O primeiro degrau 100% limpo é seu volume real para a Matriz 4×4.',
   },
 ];
 
 export function CalibrationStudio({
+  nozzleSize,
   slots,
   flush,
   onGenerateAndSlice,
@@ -146,27 +114,44 @@ export function CalibrationStudio({
 
   const spec = CALIB_SPECS.find((s) => s.id === selectedType) ?? CALIB_SPECS[0];
   const activeSlot = slots[slotIndex] ?? slots[0];
+  const defaults = getCalibrationDefaults(spec.id, nozzleSize, activeSlot.material);
 
-  const [startValue, setStartValue] = useState<number>(spec.defaultStart);
-  const [endValue, setEndValue] = useState<number>(spec.defaultEnd);
-  const [stepValue, setStepValue] = useState<number>(spec.defaultStep);
+  const [startValue, setStartValue] = useState<number>(defaults.startValue);
+  const [endValue, setEndValue] = useState<number>(defaults.endValue);
+  const [stepValue, setStepValue] = useState<number>(defaults.stepValue);
 
   // Result calculator inputs
-  const [measuredInput, setMeasuredInput] = useState<number>(215);
+  const [measuredInput, setMeasuredInput] = useState<number>(activeSlot.nozzleTemp);
   const [appliedToast, setAppliedToast] = useState<string>('');
+
+  useEffect(() => {
+    const nextDefaults = getCalibrationDefaults(selectedType, nozzleSize, activeSlot.material);
+    setStartValue(nextDefaults.startValue);
+    setEndValue(nextDefaults.endValue);
+    setStepValue(nextDefaults.stepValue);
+    if (selectedType === 'temp_tower') setMeasuredInput(activeSlot.nozzleTemp);
+    else if (selectedType === 'flow_pass1' || selectedType === 'flow_pass2') setMeasuredInput(0);
+    else if (selectedType === 'pressure_advance') setMeasuredInput(activeSlot.pressureAdvance);
+    else if (selectedType === 'retraction') setMeasuredInput(activeSlot.retractionLength);
+    else if (selectedType === 'max_volumetric') setMeasuredInput(activeSlot.maxVolumetricSpeed);
+    else if (selectedType === 'ifs_flush') setMeasuredInput(flush.matrix[slotIndex]?.[secondarySlotIndex] ?? 260);
+    else setMeasuredInput(nozzleSize === 0.25 ? 60 : 180);
+    setAppliedToast('');
+  }, [
+    selectedType,
+    nozzleSize,
+    slotIndex,
+    activeSlot.material,
+    activeSlot.nozzleTemp,
+    activeSlot.pressureAdvance,
+    activeSlot.retractionLength,
+    activeSlot.maxVolumetricSpeed,
+    secondarySlotIndex,
+    flush.matrix,
+  ]);
 
   const handleSelectSpec = (next: CalibSpec) => {
     setSelectedType(next.id);
-    setStartValue(next.defaultStart);
-    setEndValue(next.defaultEnd);
-    setStepValue(next.defaultStep);
-    if (next.id === 'temp_tower') setMeasuredInput(activeSlot.nozzleTemp);
-    else if (next.id === 'flow_pass1' || next.id === 'flow_pass2') setMeasuredInput(0);
-    else if (next.id === 'pressure_advance') setMeasuredInput(activeSlot.pressureAdvance);
-    else if (next.id === 'retraction') setMeasuredInput(activeSlot.retractionLength);
-    else if (next.id === 'max_volumetric') setMeasuredInput(activeSlot.maxVolumetricSpeed);
-    else if (next.id === 'ifs_flush') setMeasuredInput(flush.matrix[slotIndex]?.[secondarySlotIndex] ?? 260);
-    else setMeasuredInput(180);
     setAppliedToast('');
   };
 
@@ -211,11 +196,16 @@ export function CalibrationStudio({
       <div className="max-w-6xl mx-auto space-y-6">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#2b303a] pb-4">
-          <div>
-            <h2 className="text-[18px] font-bold text-white tracking-tight">
-              Suíte de Calibração Avançada — Flashforge AD5X
-            </h2>
-            <p className="text-[12px] text-[#9aa3b2] mt-0.5">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-[18px] font-bold text-white tracking-tight">
+                Suíte de Calibração Avançada — Flashforge AD5X
+              </h2>
+              <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold font-mono-num bg-[#00b36b]/15 text-[#34d399] border border-[#00b36b]/40">
+                Bico Ativo: {nozzleSize.toFixed(2)} mm • {activeSlot.material}
+              </span>
+            </div>
+            <p className="text-[12px] text-[#9aa3b2]">
               Gera geometrias reais + G-code com varredura automática por camada (estilo OrcaSlicer) e grava os valores calibrados direto nos canais do IFS.
             </p>
           </div>
@@ -237,6 +227,20 @@ export function CalibrationStudio({
             ))}
           </div>
         </div>
+
+        {nozzleSize === 0.25 && (
+          <div className="flex items-start gap-3 bg-[#f59e0b]/10 border border-[#f59e0b]/35 rounded-lg px-4 py-3 text-[12px] text-[#fde68a]">
+            <AlertTriangle className="w-4 h-4 text-[#f59e0b] shrink-0 mt-0.5" />
+            <div>
+              <strong className="text-[#fef3c7]">Atenção no OrcaSlicer / Orca-Flashforge com bico 0.25 mm:</strong>{' '}
+              ao gerar testes de calibração integrados (Flow, PA, Retração, MVS), o Orca pode sobrescrever{' '}
+              <code className="px-1 rounded bg-black/30 font-mono-num">layer_height</code> para{' '}
+              <code className="px-1 rounded bg-black/30 font-mono-num">0.20 mm</code>. Antes de fatiar cada teste, confirme{' '}
+              <code className="px-1 rounded bg-black/30 font-mono-num">layer_height = 0.12 mm</code> e{' '}
+              <code className="px-1 rounded bg-black/30 font-mono-num">1ª camada = 0.15 mm</code>.
+            </div>
+          </div>
+        )}
 
         {/* Main 2-column layout */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -289,7 +293,7 @@ export function CalibrationStudio({
                 </div>
                 <div>
                   <h3 className="text-[15px] font-bold text-white">{spec.title}</h3>
-                  <p className="text-[12px] text-[#9aa3b2]">{spec.tip}</p>
+                  <p className="text-[12px] text-[#9aa3b2]">{defaults.tip}</p>
                 </div>
               </div>
 
@@ -298,7 +302,7 @@ export function CalibrationStudio({
                   <span className="text-[#9aa3b2]">Início ({spec.unit})</span>
                   <input
                     type="number"
-                    step={spec.defaultStep < 1 ? 0.005 : 1}
+                    step={defaults.stepValue < 1 ? 0.005 : 1}
                     value={startValue}
                     onChange={(e) => setStartValue(Number(e.target.value))}
                     className="w-full bg-[#131519] border border-[#323846] rounded-md px-3 py-2 font-mono-num text-white"
@@ -308,7 +312,7 @@ export function CalibrationStudio({
                   <span className="text-[#9aa3b2]">Fim ({spec.unit})</span>
                   <input
                     type="number"
-                    step={spec.defaultStep < 1 ? 0.005 : 1}
+                    step={defaults.stepValue < 1 ? 0.005 : 1}
                     value={endValue}
                     onChange={(e) => setEndValue(Number(e.target.value))}
                     className="w-full bg-[#131519] border border-[#323846] rounded-md px-3 py-2 font-mono-num text-white"
@@ -318,7 +322,7 @@ export function CalibrationStudio({
                   <span className="text-[#9aa3b2]">Passo ({spec.unit})</span>
                   <input
                     type="number"
-                    step={spec.defaultStep < 1 ? 0.005 : 1}
+                    step={defaults.stepValue < 1 ? 0.005 : 1}
                     value={stepValue}
                     onChange={(e) => setStepValue(Number(e.target.value))}
                     className="w-full bg-[#131519] border border-[#323846] rounded-md px-3 py-2 font-mono-num text-white"
@@ -385,7 +389,17 @@ export function CalibrationStudio({
                   </span>
                   <input
                     type="number"
-                    step={selectedType === 'pressure_advance' ? 0.002 : selectedType === 'retraction' ? 0.1 : 1}
+                    step={
+                      selectedType === 'pressure_advance'
+                        ? nozzleSize === 0.25
+                          ? 0.005
+                          : 0.002
+                        : selectedType === 'retraction'
+                          ? 0.1
+                          : selectedType === 'max_volumetric' && nozzleSize === 0.25
+                            ? 0.5
+                            : 1
+                    }
                     value={measuredInput}
                     onChange={(e) => setMeasuredInput(Number(e.target.value))}
                     className="w-full bg-[#131519] border border-[#353b48] rounded-md px-3 py-2 font-mono-num text-white"

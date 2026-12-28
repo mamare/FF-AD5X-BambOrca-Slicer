@@ -14,7 +14,10 @@ import {
   buildRealOrcaCliProfileFiles,
   computeAutoFlushMatrix,
   createDefaultFlushSettings,
+  createDefaultSlotsForNozzle,
   DEFAULT_IFS_SLOTS,
+  getCalibrationDefaults,
+  getDefaultProcessPresetForNozzle,
   PROCESS_PRESETS,
 } from './data/ad5xPresets';
 import {
@@ -139,14 +142,44 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<AppTab>('prepare');
   const [firmwareMode, setFirmwareMode] = useState<FirmwareMode>('stock');
-  const [nozzleSize, setNozzleSize] = useState<NozzleSize>(0.4);
+  const [nozzleSize, setNozzleSize] = useState<NozzleSize>(0.25);
+  const nozzleSizeRef = useRef<NozzleSize>(nozzleSize);
+  nozzleSizeRef.current = nozzleSize;
   const [plateType, setPlateType] = useState<BuildPlateType>('textured_pei');
-  const [slots, setSlots] = useState<IfsSlot[]>(DEFAULT_IFS_SLOTS);
-  const [flush, setFlush] = useState<FlushSettings>(() =>
-    createDefaultFlushSettings(DEFAULT_IFS_SLOTS, 'stock')
+  const [slotsByNozzle, setSlotsByNozzle] = useState<Record<NozzleSize, IfsSlot[]>>(() => ({
+    0.25: createDefaultSlotsForNozzle(0.25),
+    0.4: DEFAULT_IFS_SLOTS.map((slot) => ({ ...slot })),
+  }));
+  const [processByNozzle, setProcessByNozzle] = useState<Record<NozzleSize, ProcessSettings>>(() => ({
+    0.25: getDefaultProcessPresetForNozzle(0.25),
+    0.4: getDefaultProcessPresetForNozzle(0.4),
+  }));
+  const slots = slotsByNozzle[nozzleSize];
+  const process = processByNozzle[nozzleSize];
+  const setSlots = useCallback(
+    (updater: IfsSlot[] | ((prev: IfsSlot[]) => IfsSlot[])) => {
+      const targetNozzle = nozzleSizeRef.current;
+      setSlotsByNozzle((prev) => ({
+        ...prev,
+        [targetNozzle]:
+          typeof updater === 'function' ? updater(prev[targetNozzle]) : updater,
+      }));
+    },
+    []
   );
-  const [process, setProcess] = useState<ProcessSettings>(
-    PROCESS_PRESETS['0.20mm Padrão AD5X (Equilibrado)']
+  const setProcess = useCallback(
+    (updater: ProcessSettings | ((prev: ProcessSettings) => ProcessSettings)) => {
+      const targetNozzle = nozzleSizeRef.current;
+      setProcessByNozzle((prev) => ({
+        ...prev,
+        [targetNozzle]:
+          typeof updater === 'function' ? updater(prev[targetNozzle]) : updater,
+      }));
+    },
+    []
+  );
+  const [flush, setFlush] = useState<FlushSettings>(() =>
+    createDefaultFlushSettings(createDefaultSlotsForNozzle(0.25), 'stock')
   );
 
   // Initialize build plate with 4-color AD5X Badge sample so user sees live IFS immediately
@@ -431,6 +464,19 @@ export default function App() {
       return next;
     });
   }, [slots, showToast, connection.simulationMode]);
+
+  const handleNozzleSizeChange = useCallback(
+    (next: NozzleSize) => {
+      nozzleSizeRef.current = next;
+      setNozzleSize(next);
+      setFlush((f) => ({
+        ...f,
+        matrix: computeAutoFlushMatrix(slotsByNozzle[next], firmwareMode),
+      }));
+      showToast(`Bico ${next.toFixed(2)} mm ativado (perfis isolados de 0.25 e 0.40 mm).`);
+    },
+    [slotsByNozzle, firmwareMode, showToast]
+  );
 
   const handleUpdateSlot = useCallback((toolIndex: 0 | 1 | 2 | 3, patch: Partial<IfsSlot>) => {
     setSlots((prev) => prev.map((s) => (s.toolIndex === toolIndex ? { ...s, ...patch } : s)));
@@ -1738,22 +1784,28 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
         setProcess((prev) => ({ ...prev, enableSupport: true, supportType: 'tree' }));
         showToast('Suporte Árvore Orgânico ativado.');
       } else if (action.kind === 'apply_speed_profile') {
-        setProcess(PROCESS_PRESETS['0.20mm Turbo CoreXY (Máx. Performance)']);
-        showToast('Perfil Turbo CoreXY aplicado!');
+        if (nozzleSize === 0.25) {
+          setProcess(PROCESS_PRESETS['0.14mm PETG Funcional 0.25mm AD5X (Resistência & Fluxo)']);
+          showToast('Perfil 0.14mm Funcional (0.25 mm) aplicado!');
+        } else {
+          setProcess(PROCESS_PRESETS['0.20mm Turbo CoreXY (Máx. Performance)']);
+          showToast('Perfil Turbo CoreXY aplicado!');
+        }
       } else if (action.kind === 'pause_printer') {
         void handleSendControl('pause');
       } else if (action.kind === 'generate_calibration') {
         const type = (action.payload?.type as CalibrationType) ?? 'pressure_advance';
+        const defaults = getCalibrationDefaults(type, nozzleSize, slots[0].material);
         handleGenerateCalibration(type, {
-          startValue: type === 'ifs_flush' ? 80 : type === 'retraction' ? 0.2 : type === 'max_volumetric' ? 8 : 0,
-          endValue: type === 'ifs_flush' ? 430 : type === 'retraction' ? 1.6 : type === 'max_volumetric' ? 28 : 0.08,
-          stepValue: type === 'ifs_flush' ? 70 : type === 'retraction' ? 0.2 : type === 'max_volumetric' ? 2 : 0.01,
+          startValue: defaults.startValue,
+          endValue: defaults.endValue,
+          stepValue: defaults.stepValue,
           slotIndex: 0,
           secondarySlotIndex: type === 'ifs_flush' ? 1 : undefined,
         });
       }
     },
-    [slots, firmwareMode, handleToggleFirmwareMode, handleSendControl, handleGenerateCalibration, showToast]
+    [nozzleSize, slots, firmwareMode, handleToggleFirmwareMode, handleSendControl, handleGenerateCalibration, showToast]
   );
 
   return (
@@ -1794,7 +1846,7 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
           <>
             <PrepareSidebar
               nozzleSize={nozzleSize}
-              onNozzleSizeChange={setNozzleSize}
+              onNozzleSizeChange={handleNozzleSizeChange}
               plateType={plateType}
               onPlateTypeChange={setPlateType}
               firmwareMode={firmwareMode}
@@ -1913,6 +1965,7 @@ Responda com um veredito curto: [OK], [ATENÇÃO] ou [PAUSAR IMPRESSÃO] + expli
 
         {activeTab === 'calibration' && (
           <CalibrationStudio
+            nozzleSize={nozzleSize}
             slots={slots}
             flush={flush}
             onGenerateAndSlice={handleGenerateCalibration}

@@ -1,5 +1,6 @@
 import type {
   BuildPlateType,
+  CalibrationType,
   FilamentMaterial,
   FirmwareMode,
   FlushSettings,
@@ -8,6 +9,8 @@ import type {
   ProcessSettings,
   SliceWarning,
 } from '../types/slicer';
+
+export const SUPPORTED_NOZZLES: readonly NozzleSize[] = [0.25, 0.4] as const;
 
 export const AD5X_SPECS = {
   model: 'Flashforge AD5X',
@@ -180,6 +183,121 @@ export const DEFAULT_IFS_SLOTS: IfsSlot[] = [
   },
 ];
 
+export const MATERIAL_PRESETS_025: Record<
+  FilamentMaterial,
+  Omit<IfsSlot, 'slotId' | 'toolIndex' | 'enabled' | 'name' | 'colorHex'>
+> = {
+  PLA: {
+    ...MATERIAL_PRESETS.PLA,
+    pressureAdvance: 0.085,
+    maxVolumetricSpeed: 6.5,
+    retractionLength: 0.7,
+    retractionSpeed: 45,
+  },
+  'HS-PLA': {
+    ...MATERIAL_PRESETS['HS-PLA'],
+    pressureAdvance: 0.08,
+    maxVolumetricSpeed: 8.0,
+    retractionLength: 0.7,
+    retractionSpeed: 45,
+  },
+  'PLA-Silk': {
+    ...MATERIAL_PRESETS['PLA-Silk'],
+    pressureAdvance: 0.09,
+    maxVolumetricSpeed: 5.0,
+    retractionLength: 0.7,
+    retractionSpeed: 35,
+  },
+  'PLA-CF': {
+    ...MATERIAL_PRESETS['PLA-CF'],
+    pressureAdvance: 0.08,
+    maxVolumetricSpeed: 3.5,
+    retractionLength: 0.6,
+  },
+  PETG: {
+    ...MATERIAL_PRESETS.PETG,
+    nozzleTemp: 245,
+    firstLayerNozzleTemp: 250,
+    bedTemp: 75,
+    flowRatio: 0.96,
+    pressureAdvance: 0.10,
+    maxVolumetricSpeed: 4.5,
+    retractionLength: 0.8,
+    retractionSpeed: 40,
+    coolingPercent: 35,
+    densityGcm3: 1.27,
+    costPerKgBRL: 125,
+  },
+  'TPU-64D': {
+    ...MATERIAL_PRESETS['TPU-64D'],
+    pressureAdvance: 0.12,
+    maxVolumetricSpeed: 2.5,
+    retractionLength: 0.3,
+    retractionSpeed: 25,
+  },
+  ABS: {
+    ...MATERIAL_PRESETS.ABS,
+    pressureAdvance: 0.09,
+    maxVolumetricSpeed: 5.5,
+    retractionLength: 0.7,
+    retractionSpeed: 40,
+  },
+  ASA: {
+    ...MATERIAL_PRESETS.ASA,
+    pressureAdvance: 0.09,
+    maxVolumetricSpeed: 5.5,
+    retractionLength: 0.7,
+    retractionSpeed: 40,
+  },
+};
+
+export function getMaterialPresetForNozzle(
+  material: FilamentMaterial,
+  nozzleSize: NozzleSize
+): Omit<IfsSlot, 'slotId' | 'toolIndex' | 'enabled' | 'name' | 'colorHex'> {
+  return nozzleSize === 0.25 ? MATERIAL_PRESETS_025[material] : MATERIAL_PRESETS[material];
+}
+
+export function createDefaultSlotsForNozzle(nozzleSize: NozzleSize): IfsSlot[] {
+  if (nozzleSize === 0.4) {
+    return DEFAULT_IFS_SLOTS.map((slot) => ({ ...slot }));
+  }
+  return [
+    {
+      slotId: 1,
+      toolIndex: 0,
+      enabled: true,
+      name: 'PETG 0.25mm (Calibração)',
+      colorHex: '#0ea5e9',
+      ...MATERIAL_PRESETS_025.PETG,
+    },
+    {
+      slotId: 2,
+      toolIndex: 1,
+      enabled: true,
+      name: 'PETG Branco',
+      colorHex: '#f1f5f9',
+      ...MATERIAL_PRESETS_025.PETG,
+    },
+    {
+      slotId: 3,
+      toolIndex: 2,
+      enabled: true,
+      name: 'HS-PLA Verde Bambu',
+      colorHex: '#00b36b',
+      ...MATERIAL_PRESETS_025['HS-PLA'],
+    },
+    {
+      slotId: 4,
+      toolIndex: 3,
+      enabled: true,
+      name: 'PLA Preto Fosco',
+      colorHex: '#1f2329',
+      ...MATERIAL_PRESETS_025.PLA,
+    },
+  ];
+}
+
 export function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
   const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean;
@@ -241,7 +359,7 @@ export function createDefaultFlushSettings(slots: IfsSlot[], firmwareMode: Firmw
   };
 }
 
-export const PROCESS_PRESETS: Record<string, ProcessSettings> = {
+const PROCESS_PRESETS_04: Record<string, ProcessSettings> = {
   '0.20mm Padrão AD5X (Equilibrado)': {
     presetName: '0.20mm Padrão AD5X (Equilibrado)',
     layerHeight: 0.2,
@@ -436,6 +554,310 @@ export const PROCESS_PRESETS: Record<string, ProcessSettings> = {
   },
 };
 
+const BASE_025_PRESET: ProcessSettings = {
+  presetName: '0.12mm Padrão 0.25mm AD5X (Calibração & Detalhe)',
+  layerHeight: 0.12,
+  firstLayerHeight: 0.15,
+  lineWidth: 0.26,
+  wallGenerator: 'arachne',
+  wallOrder: 'inner/outer',
+  preciseWall: true,
+  seamPosition: 'aligned',
+  seamScarf: 'none',
+  elephantFootCompensation: 0.1,
+  xyContourCompensation: 0,
+  xyHoleCompensation: 0.04,
+  ironingType: 'no_ironing',
+  adaptiveLayerHeight: false,
+  wallLoops: 3,
+  topShellLayers: 7,
+  bottomShellLayers: 5,
+  topSurfacePattern: 'monotonicline',
+  sparseInfillDensity: 15,
+  sparseInfillPattern: 'gyroid',
+  firstLayerSpeed: 25,
+  outerWallSpeed: 60,
+  innerWallSpeed: 110,
+  sparseInfillSpeed: 100,
+  bridgeSpeed: 30,
+  travelSpeed: 400,
+  overhangSlowdown: true,
+  overhangSpeed25: 40,
+  overhangSpeed50: 25,
+  overhangSpeed75: 15,
+  normalAccel: 5000,
+  outerWallAccel: 2500,
+  squareCornerVelocity: 7,
+  enableSupport: false,
+  supportType: 'tree',
+  supportStyle: 'tree_organic',
+  supportThresholdAngle: 35,
+  supportTopZDistance: 0.12,
+  supportInterfaceLayers: 3,
+  supportOnBuildPlateOnly: true,
+  brimType: 'outer_only',
+  brimWidth: 4,
+  zHopHeight: 0.3,
+  enableKamp: false,
+  levelingBeforePrint: true,
+  flowCalibrationOnStart: false,
+};
+
+const PROCESS_PRESETS_025: Record<string, ProcessSettings> = {
+  '0.12mm Padrão 0.25mm AD5X (Calibração & Detalhe)': {
+    ...BASE_025_PRESET,
+  },
+  '0.10mm Ultra Detalhe 0.25mm AD5X (Miniaturas)': {
+    ...BASE_025_PRESET,
+    presetName: '0.10mm Ultra Detalhe 0.25mm AD5X (Miniaturas)',
+    layerHeight: 0.1,
+    firstLayerHeight: 0.15,
+    lineWidth: 0.25,
+    wallLoops: 3,
+    topShellLayers: 8,
+    bottomShellLayers: 5,
+    firstLayerSpeed: 20,
+    outerWallSpeed: 50,
+    innerWallSpeed: 90,
+    sparseInfillSpeed: 90,
+    bridgeSpeed: 25,
+    travelSpeed: 380,
+    normalAccel: 4000,
+    outerWallAccel: 2000,
+    squareCornerVelocity: 6,
+    supportTopZDistance: 0.1,
+    zHopHeight: 0.3,
+    levelingBeforePrint: true,
+  },
+  '0.08mm Micro Detalhe 0.25mm AD5X (Máx. Resolução)': {
+    ...BASE_025_PRESET,
+    presetName: '0.08mm Micro Detalhe 0.25mm AD5X (Máx. Resolução)',
+    layerHeight: 0.08,
+    firstLayerHeight: 0.14,
+    lineWidth: 0.25,
+    wallLoops: 4,
+    topShellLayers: 10,
+    bottomShellLayers: 6,
+    firstLayerSpeed: 20,
+    outerWallSpeed: 45,
+    innerWallSpeed: 80,
+    sparseInfillSpeed: 80,
+    bridgeSpeed: 25,
+    travelSpeed: 350,
+    normalAccel: 3500,
+    outerWallAccel: 1800,
+    squareCornerVelocity: 6,
+    supportTopZDistance: 0.08,
+    zHopHeight: 0.25,
+    levelingBeforePrint: true,
+  },
+  '0.14mm PETG Funcional 0.25mm AD5X (Resistência & Fluxo)': {
+    ...BASE_025_PRESET,
+    presetName: '0.14mm PETG Funcional 0.25mm AD5X (Resistência & Fluxo)',
+    layerHeight: 0.14,
+    firstLayerHeight: 0.16,
+    lineWidth: 0.28,
+    wallLoops: 4,
+    topShellLayers: 6,
+    bottomShellLayers: 5,
+    sparseInfillDensity: 20,
+    firstLayerSpeed: 25,
+    outerWallSpeed: 65,
+    innerWallSpeed: 115,
+    sparseInfillSpeed: 100,
+    bridgeSpeed: 30,
+    travelSpeed: 420,
+    normalAccel: 5000,
+    outerWallAccel: 2500,
+    squareCornerVelocity: 7,
+    supportTopZDistance: 0.14,
+    zHopHeight: 0.3,
+    levelingBeforePrint: true,
+  },
+};
+
+export const PROCESS_PRESETS_BY_NOZZLE: Record<NozzleSize, Record<string, ProcessSettings>> = {
+  0.25: PROCESS_PRESETS_025,
+  0.4: PROCESS_PRESETS_04,
+};
+
+export const PROCESS_PRESETS: Record<string, ProcessSettings> = {
+  ...PROCESS_PRESETS_BY_NOZZLE[0.4],
+  ...PROCESS_PRESETS_BY_NOZZLE[0.25],
+};
+
+export function getProcessPresetsForNozzle(nozzleSize: NozzleSize): Record<string, ProcessSettings> {
+  return PROCESS_PRESETS_BY_NOZZLE[nozzleSize];
+}
+
+export function getDefaultProcessPresetForNozzle(nozzleSize: NozzleSize): ProcessSettings {
+  const presets = PROCESS_PRESETS_BY_NOZZLE[nozzleSize];
+  const firstKey = Object.keys(presets)[0];
+  return { ...presets[firstKey] };
+}
+
+export function getCalibrationDefaults(
+  type: CalibrationType,
+  nozzleSize: NozzleSize,
+  material: FilamentMaterial
+): { startValue: number; endValue: number; stepValue: number; tip: string } {
+  const is025 = nozzleSize === 0.25;
+  const isPetg = material === 'PETG';
+  const isHighTemp = material === 'ABS' || material === 'ASA';
+
+  switch (type) {
+    case 'temp_tower':
+      if (isPetg && is025) {
+        return {
+          startValue: 255,
+          endValue: 225,
+          stepValue: 5,
+          tip: 'PETG no bico 0.25 mm geralmente pede +5 °C vs 0.40 mm (faixa típica 240–250 °C). No OrcaSlicer, trave layer_height em 0.12 mm antes de fatiar.',
+        };
+      }
+      if (isPetg) {
+        return {
+          startValue: 260,
+          endValue: 225,
+          stepValue: 5,
+          tip: 'Para PETG no bico 0.40 mm na AD5X, teste 260→225 °C e avalie brilho, pontes e adesão entre camadas.',
+        };
+      }
+      if (isHighTemp) {
+        return {
+          startValue: 280,
+          endValue: 245,
+          stepValue: 5,
+          tip: `Para ${material} na AD5X, comece em 280→245 °C e evite correntes de ar (mesa 100 °C).`,
+        };
+      }
+      return {
+        startValue: 230,
+        endValue: 195,
+        stepValue: 5,
+        tip: is025
+          ? `Para ${material} no bico 0.25 mm comece em 230→195 °C e confira layer_height = 0.12 mm no OrcaSlicer.`
+          : 'Para HS-PLA na AD5X comece em 230→195 °C; para PETG use 260→225 °C.',
+      };
+
+    case 'flow_pass1':
+      return {
+        startValue: -20,
+        endValue: 20,
+        stepValue: 5,
+        tip: is025
+          ? 'ATENÇÃO OrcaSlicer: ao gerar Flow Pass 1, confira se o Orca não sobrescreveu layer_height para 0.20 mm — volte para 0.12 mm (1ª camada 0.15 mm)!'
+          : 'Escolha a placa mais lisa ao toque sem falhas entre linhas e digite o valor na calculadora.',
+      };
+
+    case 'flow_pass2':
+      return {
+        startValue: -9,
+        endValue: 0,
+        stepValue: 1,
+        tip: is025
+          ? 'Refinamento fino no bico 0.25 mm (-9% a 0%). Confira novamente layer_height = 0.12 mm (1ª camada 0.15 mm) antes de fatiar.'
+          : 'Use após o Pass 1 para obter tolerância dimensional ±0.1 mm na AD5X.',
+      };
+
+    case 'pressure_advance':
+      if (is025 && isPetg) {
+        return {
+          startValue: 0.04,
+          endValue: 0.18,
+          stepValue: 0.01,
+          tip: 'O bico 0.25 mm tem maior resistência hidráulica (∝ 1/r⁴). Para PETG na AD5X, a faixa típica fica entre 0.08 e 0.15 — prefira o método PA Pattern na PEI Texturizada.',
+        };
+      }
+      if (is025) {
+        return {
+          startValue: 0.04,
+          endValue: 0.16,
+          stepValue: 0.01,
+          tip: `No bico 0.25 mm, o PA de ${material} é bem maior que no 0.40 mm devido à restrição do orifício. Use PA Pattern na PEI Texturizada.`,
+        };
+      }
+      return {
+        startValue: 0.0,
+        endValue: 0.08,
+        stepValue: 0.01,
+        tip: 'Na AD5X Direct Drive (0.40 mm), PLA normalmente fica entre 0.028 e 0.042; PETG entre 0.045 e 0.065.',
+      };
+
+    case 'retraction':
+      if (is025) {
+        return {
+          startValue: 0.2,
+          endValue: 1.4,
+          stepValue: 0.1,
+          tip: 'No bico 0.25 mm, evite retração > 1.4 mm (risco alto de heat creep e entupimento, principalmente com PETG). Busque o menor valor limpo.',
+        };
+      }
+      return {
+        startValue: 0.2,
+        endValue: 1.6,
+        stepValue: 0.2,
+        tip: 'Evite retração > 1.8 mm no extrusor Direct Drive da AD5X para não causar entupimento.',
+      };
+
+    case 'max_volumetric':
+      if (is025 && isPetg) {
+        return {
+          startValue: 1.5,
+          endValue: 10,
+          stepValue: 0.5,
+          tip: 'PETG comum no bico 0.25 mm costuma atingir o teto entre 3.5–6.5 mm³/s (HS-PETG até ~8 mm³/s). Aplique 85–90% do valor medido antes de fatiar peças.',
+        };
+      }
+      if (is025) {
+        return {
+          startValue: 2,
+          endValue: 12,
+          stepValue: 0.5,
+          tip: `No bico 0.25 mm, ${material} tem fluxo volumétrico bem menor que no 0.40 mm. Use 85–90% da altura onde surgir falha ou mudança fosco/brilhante.`,
+        };
+      }
+      return {
+        startValue: 8,
+        endValue: 28,
+        stepValue: 2,
+        tip: 'Meça com paquímetro a altura (mm) onde começa falha na parede e multiplique com segurança de 90%.',
+      };
+
+    case 'vfa_tolerance':
+      if (is025) {
+        return {
+          startValue: 30,
+          endValue: 140,
+          stepValue: 15,
+          tip: 'Com bico 0.25 mm, priorize paredes externas limpas entre 45–80 mm/s para evitar ghosting e sub-extrusão.',
+        };
+      }
+      return {
+        startValue: 60,
+        endValue: 280,
+        stepValue: 30,
+        tip: 'A AD5X CoreXY costuma apresentar paredes mais limpas entre 140–220 mm/s.',
+      };
+
+    case 'ifs_flush':
+      if (is025) {
+        return {
+          startValue: 60,
+          endValue: 360,
+          stepValue: 60,
+          tip: 'Teste Preto → Branco (pior caso) no bico 0.25 mm. O menor orifício facilita purga mais limpa com volumes um pouco menores.',
+        };
+      }
+      return {
+        startValue: 80,
+        endValue: 430,
+        stepValue: 70,
+        tip: 'Teste Preto → Branco (pior caso). O primeiro degrau 100% limpo é seu volume real para a Matriz 4×4.',
+      };
+  }
+}
+
 export const BUILD_PLATES: Record<BuildPlateType, { label: string; bedOffsetC: number; desc: string }> = {
   textured_pei: {
     label: 'PEI Texturizada AD5X (Original)',
@@ -493,15 +915,62 @@ export function validateIfsCompatibility(
           'A AD5X é CoreXY aberta de fábrica. Sem kit de fechamento (enclosure), ABS/ASA pode empenar; use brim de 8 mm e ventilação ≤ 20%.',
       });
     }
-    if (s.material === 'TPU-64D' && nozzleSize < 0.6) {
+    if (s.material === 'TPU-64D') {
+      if (nozzleSize === 0.25) {
+        warnings.push({
+          severity: 'warning',
+          code: 'AD5X_025_TPU_CLOG',
+          title: 'Risco alto de entupimento com TPU 64D no bico 0.25 mm',
+          detail:
+            'TPU 64D no bico 0.25 mm sofre muita contrapressão no IFS e extrusora. Prefira o bico 0.40 mm (ou mantenha fluxo ≤ 2.5 mm³/s e retração ≤ 0.3 mm).',
+        });
+      } else {
+        warnings.push({
+          severity: 'info',
+          code: 'AD5X_TPU_NOZZLE',
+          title: 'Dica Flashforge para TPU 64D no IFS',
+          detail:
+            'A Flashforge recomenda bico de 0.6 mm para TPU 64D multicolor no IFS; neste fork 0.25/0.40 mm mantenha fluxo ≤ 8 mm³/s com 0.40 mm.',
+        });
+      }
+    }
+    if (nozzleSize === 0.25 && s.material === 'PLA-CF') {
       warnings.push({
-        severity: 'info',
-        code: 'AD5X_TPU_NOZZLE',
-        title: 'Dica Flashforge para TPU 64D no IFS',
+        severity: 'error',
+        code: 'AD5X_025_ABRASIVE_CLOG',
+        title: 'Filamento com fibra (PLA-CF) bloqueado no bico 0.25 mm',
         detail:
-          'A Flashforge recomenda bico de 0.6 mm para TPU 64D multicolor no IFS para evitar entupimentos; com 0.4 mm mantenha fluxo ≤ 8 mm³/s.',
+          'O bico 0.25 mm da AD5X (latão + ponta aço inox) entope rapidamente com partículas/fibras. Troque para o bico 0.40 mm ou use filamento puro sem carga.',
       });
     }
+    if (nozzleSize === 0.25 && s.maxVolumetricSpeed > 9) {
+      warnings.push({
+        severity: 'warning',
+        code: 'AD5X_025_HIGH_MVS',
+        title: `MVS muito alto (${s.maxVolumetricSpeed} mm³/s) para bico 0.25 mm`,
+        detail:
+          'No bico 0.25 mm, valores acima de 9 mm³/s causam sub-extrusão e cliques no extrusor. Para PETG comum comece em 4.5 mm³/s e calibre o limite real.',
+      });
+    }
+    if (nozzleSize === 0.25 && s.material === 'PETG' && s.coolingPercent > 60) {
+      warnings.push({
+        severity: 'info',
+        code: 'AD5X_025_PETG_COOLING',
+        title: `Ventilação alta (${s.coolingPercent}%) para PETG no bico 0.25 mm`,
+        detail:
+          'PETG perde adesão entre camadas finas com fan alto. Recomenda-se 0% nas 3 primeiras camadas, 25–45% normal e ~75% apenas em overhangs.',
+      });
+    }
+  }
+
+  if (nozzleSize === 0.25 && process.layerHeight > 0.16) {
+    warnings.push({
+      severity: 'warning',
+      code: 'AD5X_025_LAYER_HEIGHT',
+      title: `Altura de camada (${process.layerHeight} mm) acima do limite seguro para 0.25 mm`,
+      detail:
+        'Para o bico 0.25 mm da AD5X mantenha layer_height entre 0.08 mm e 0.16 mm (padrão recomendado: 0.12 mm). Valores como 0.20 mm causam falha de adesão.',
+    });
   }
 
   if (!process.overhangSlowdown) {
@@ -726,12 +1195,15 @@ export function buildRealOrcaCliProfileFiles(options: {
     printable_area: ['0x0', '220x0', '220x220', '0x220'],
     printable_height: '220',
     nozzle_diameter: [String(nozzleSize)],
+    nozzle_type: 'stainless_steel',
+    min_layer_height: ['0.08'],
+    max_layer_height: [nozzleSize === 0.25 ? '0.16' : '0.28'],
     extruder_colour: slots.map((s) => s.colorHex),
     single_extruder_multi_material: '1',
     machine_max_speed_x: ['600'],
     machine_max_speed_y: ['600'],
     machine_max_speed_z: ['20'],
-    machine_max_speed_e: ['60'],
+    machine_max_speed_e: [nozzleSize === 0.25 ? '30' : '60'],
     machine_max_acceleration_x: ['20000'],
     machine_max_acceleration_y: ['20000'],
     machine_max_acceleration_z: ['500'],
@@ -744,8 +1216,11 @@ export function buildRealOrcaCliProfileFiles(options: {
     retraction_length: [String(slots[0]?.retractionLength ?? 0.8)],
     retraction_speed: [String(slots[0]?.retractionSpeed ?? 40)],
     deretraction_speed: [String(slots[0]?.retractionSpeed ?? 40)],
+    wipe: ['1'],
+    wipe_distance: ['2'],
+    retract_before_wipe: ['100%'],
     z_hop: [String(process.zHopHeight)],
-    z_hop_types: ['Normal Lift'],
+    z_hop_types: ['Auto Lift'],
     retract_length_toolchange: [isZMod ? String(flush.retractBeforeCutMm) : '0'],
     parking_pos_retraction: '1',
     machine_start_gcode: isZMod
@@ -769,8 +1244,11 @@ export function buildRealOrcaCliProfileFiles(options: {
     layer_height: String(process.layerHeight),
     initial_layer_print_height: String(process.firstLayerHeight),
     line_width: String(process.lineWidth),
+    initial_layer_line_width: String(nozzleSize === 0.25 ? 0.3 : 0.45),
     outer_wall_line_width: String(process.lineWidth),
-    inner_wall_line_width: String((process.lineWidth * 1.07).toFixed(2)),
+    inner_wall_line_width: String(nozzleSize === 0.25 ? 0.3 : Number((process.lineWidth * 1.07).toFixed(2))),
+    sparse_infill_line_width: String(nozzleSize === 0.25 ? 0.3 : Number((process.lineWidth * 1.07).toFixed(2))),
+    top_surface_line_width: String(nozzleSize === 0.25 ? 0.28 : process.lineWidth),
     wall_generator: process.wallGenerator,
     wall_sequence: process.wallOrder === 'inner/outer' ? 'inner wall/outer wall' : process.wallOrder === 'outer/inner' ? 'outer wall/inner wall' : 'inner-outer-inner wall',
     precise_outer_wall: process.preciseWall ? '1' : '0',
@@ -853,8 +1331,10 @@ export function buildRealOrcaCliProfileFiles(options: {
         enable_pressure_advance: ['1'],
         pressure_advance: [String(s.pressureAdvance)],
         filament_max_volumetric_speed: [String(s.maxVolumetricSpeed)],
+        close_fan_the_first_x_layers: [s.material === 'PETG' || s.material === 'ABS' || s.material === 'ASA' ? '3' : '1'],
         fan_min_speed: [String(s.coolingPercent)],
         fan_max_speed: [String(s.coolingPercent)],
+        overhang_fan_speed: [s.material === 'PETG' ? '75' : String(s.coolingPercent)],
         filament_cost: [String(s.costPerKgBRL)],
       },
       null,
