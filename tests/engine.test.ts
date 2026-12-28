@@ -714,6 +714,7 @@ G1 X100 Y100 E0.60 F15000
     expect(plaFilament.nozzle_temperature).toEqual(['220']);
     expect(plaFilament.nozzle_temperature_initial_layer).toEqual(['225']);
     expect(plaFilament.textured_plate_temp).toEqual(['55']);
+    expect(plaFilament.filament_flow_ratio).toEqual(['0.94']);
     expect(plaFilament.filament_max_volumetric_speed).toEqual(['6.5']);
     expect(plaFilament.pressure_advance).toEqual(['0.085']);
 
@@ -736,7 +737,9 @@ G1 X100 Y100 E0.60 F15000
     expect(log.nozzles['0.40']).toBeDefined();
     expect(log.steps.printer_autocalib).toBe('done');
     expect(log.steps.temp_tower).toBe('done');
+    expect(log.steps.flow_pass2).toBe('done');
     expect(log.nozzles['0.25'].materials.PLA.calibrated.nozzleTempC).toBe(220);
+    expect(log.nozzles['0.25'].materials.PLA.calibrated.flowRatioFinal).toBe(0.94);
     expect(log.firmware).toBe('stock');
     expect(log.buildPlate).toBe('textured_pei');
   });

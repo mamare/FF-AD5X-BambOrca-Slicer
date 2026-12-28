@@ -19,7 +19,7 @@
     "first_layer_z_offset": "done",
     "temp_tower": "done",
     "flow_pass1": "done",
-    "flow_pass2": "pending",
+    "flow_pass2": "done",
     "pressure_advance": "pending",
     "max_volumetric": "pending",
     "retraction": "pending"
@@ -63,13 +63,13 @@
             "firstLayerNozzleTempC": 225,
             "bedTempC": 55,
             "flowRatioPass1": 0.931,
-            "flowRatioFinal": null,
+            "flowRatioFinal": 0.94,
             "pressureAdvance": null,
             "maxVolumetricSpeedMeasuredMm3s": null,
             "maxVolumetricSpeedSafeMm3s": null,
             "retractionLengthMm": null,
             "retractionSpeedMmS": null,
-            "notes": "Passo 1: 60x60x0.15mm bem aderido com Z-offset 0.090mm na tela (queda de energia em ~65%, brim levemente aberto — reavaliar após Fluxo). Passo 2 (Torre 225->205°C): 220°C venceu com ponte reta, cone limpo e overhang liso; 215°C iniciou fios caídos na ponte e falha na ponta do cone; 210°C delaminou sobre 215°C (base/brim permaneceram firmes na PEI). Passo 3 (Flow Pass 1, base 0.98): +20/+15/+10/+5 sobre-extrudadas; 0 quase liso com leve crista no anel central; -5 espelhado/vencedor; -10/-15/-20 iniciando sub-extrusão. Mantendo 0.98 como base para o Pass 2 (-9 a 0) enquadrar -7..-2 em passos de 1%."
+            "notes": "Passo 1: 60x60x0.15mm bem aderido com Z-offset 0.090mm na tela (queda de energia em ~65%, brim levemente aberto — reavaliar após Fluxo). Passo 2 (Torre 225->205°C): 220°C venceu com ponte reta, cone limpo e overhang liso; 215°C iniciou fios caídos na ponte e falha na ponta do cone; 210°C delaminou sobre 215°C (base/brim permaneceram firmes na PEI). Passo 3 (Flow Pass 1, base 0.98): +20/+15/+10/+5 sobre-extrudadas; 0 quase liso com leve crista no anel central; -5 espelhado/vencedor; -10/-15/-20 iniciando sub-extrusão. Mantendo 0.98 como base para o Pass 2 (-9 a 0) enquadrar -7..-2 em passos de 1%. Passo 3b (Flow Pass 2, base 0.98): 0/-1/-2 ainda exibem anel central de leve excesso; -3 quase neutro; -4 (0.941 -> 0.94) venceu totalmente liso e selado sem sulcos; -5 já inicia micro-estrias sutis nos arcos; -6..-9 com sulcos progressivos de sub-extrusão."
           }
         },
         "PETG": {
