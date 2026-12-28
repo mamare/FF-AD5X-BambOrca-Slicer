@@ -25,6 +25,6 @@
   "wipe_distance": ["2"],
   "z_hop": ["0.3"],
   "z_hop_types": ["Auto Lift"],
-  "default_print_profile": "0.12mm Padrao @FF AD5X 0.25mm PETG",
-  "default_filament_profile": ["AD5X 0.25mm PETG Stock (Baseline)"]
+  "default_print_profile": "0.12mm Padrao @FF AD5X 0.25mm PLA",
+  "default_filament_profile": ["AD5X 0.25mm PLA Stock (Baseline)"]
 }

@@ -7,6 +7,7 @@
   "version": "2.2.0.0",
   "print_settings_id": "0.20mm Padrao @FF AD5X 0.40mm PETG",
   "compatible_printers": [
+    "Flashforge AD5X 0.4 nozzle WIFI",
     "Flashforge AD5X 0.4 nozzle",
     "FlashForge AD5X 0.4 nozzle",
     "FF-AD5X 0.40mm Stock (Baseline)"

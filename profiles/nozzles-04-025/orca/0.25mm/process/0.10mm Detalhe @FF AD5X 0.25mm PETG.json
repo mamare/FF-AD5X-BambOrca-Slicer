@@ -7,6 +7,7 @@
   "version": "2.2.0.0",
   "print_settings_id": "0.10mm Detalhe @FF AD5X 0.25mm PETG",
   "compatible_printers": [
+    "Flashforge AD5X 0.25 nozzle WiFi",
     "FlashForge AD5X 0.25 nozzle",
     "Flashforge AD5X 0.25 nozzle",
     "FF-AD5X 0.25mm Stock (Calibracao)"

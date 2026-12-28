@@ -671,6 +671,7 @@ G1 X100 Y100 E0.60 F15000
     const machine = JSON.parse(files.machineJson);
     const proc = JSON.parse(files.processJson);
     const filament0 = JSON.parse(files.filamentJsons[0]);
+    const filament1 = JSON.parse(files.filamentJsons[1]);
     expect(machine.nozzle_diameter).toEqual(['0.25']);
     expect(machine.machine_max_speed_e).toEqual(['30']);
     expect(machine.max_layer_height).toEqual(['0.16']);
@@ -678,8 +679,11 @@ G1 X100 Y100 E0.60 F15000
     expect(machine.z_hop_types).toEqual(['Auto Lift']);
     expect(proc.initial_layer_line_width).toBe('0.3');
     expect(proc.top_surface_line_width).toBe('0.28');
-    expect(filament0.close_fan_the_first_x_layers).toEqual(['3']);
-    expect(filament0.overhang_fan_speed).toEqual(['75']);
+    expect(filament0.close_fan_the_first_x_layers).toEqual(['1']);
+    expect(filament0.nozzle_temperature).toEqual(['215']);
+    expect(filament0.filament_max_volumetric_speed).toEqual(['6.5']);
+    expect(filament1.close_fan_the_first_x_layers).toEqual(['3']);
+    expect(filament1.overhang_fan_speed).toEqual(['75']);
   });
 
   test('profiles/nozzles-04-025 contains valid JSON configs and calibration ledger for 0.25 and 0.40', () => {
@@ -694,16 +698,40 @@ G1 X100 Y100 E0.60 F15000
       return out;
     };
     const jsonFiles = collectJson(baseDir);
-    expect(jsonFiles.length).toBeGreaterThanOrEqual(9);
+    expect(jsonFiles.length).toBeGreaterThanOrEqual(12);
     for (const file of jsonFiles) {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf-8'));
       expect(parsed).toBeDefined();
     }
 
+    const plaFilament = JSON.parse(
+      fs.readFileSync(
+        path.join(baseDir, 'orca', '0.25mm', 'filament', 'AD5X 0.25mm PLA Stock (Baseline).json'),
+        'utf-8'
+      )
+    );
+    expect(plaFilament.compatible_printers).toContain('Flashforge AD5X 0.25 nozzle WiFi');
+    expect(plaFilament.nozzle_temperature).toEqual(['215']);
+    expect(plaFilament.textured_plate_temp).toEqual(['55']);
+    expect(plaFilament.filament_max_volumetric_speed).toEqual(['6.5']);
+    expect(plaFilament.pressure_advance).toEqual(['0.085']);
+
+    const plaProcess = JSON.parse(
+      fs.readFileSync(
+        path.join(baseDir, 'orca', '0.25mm', 'process', '0.12mm Padrao @FF AD5X 0.25mm PLA.json'),
+        'utf-8'
+      )
+    );
+    expect(plaProcess.compatible_printers).toContain('Flashforge AD5X 0.25 nozzle WiFi');
+    expect(plaProcess.layer_height).toBe('0.12');
+    expect(plaProcess.initial_layer_print_height).toBe('0.15');
+
     const log = JSON.parse(
       fs.readFileSync(path.join(baseDir, 'calibration-log.json'), 'utf-8')
     );
-    expect(log.nozzles['0.25']).toBeDefined();
+    expect(log.activeCalibration.material).toBe('PLA');
+    expect(log.nozzles['0.25'].materials.PLA).toBeDefined();
+    expect(log.nozzles['0.25'].materials.PETG).toBeDefined();
     expect(log.nozzles['0.40']).toBeDefined();
     expect(log.steps.printer_autocalib).toBe('done');
     expect(log.firmware).toBe('stock');

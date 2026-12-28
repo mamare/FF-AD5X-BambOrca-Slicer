@@ -8,6 +8,7 @@
   "filament_settings_id": ["AD5X 0.25mm PETG Stock (Baseline)"],
   "filament_type": ["PETG"],
   "compatible_printers": [
+    "Flashforge AD5X 0.25 nozzle WiFi",
     "FlashForge AD5X 0.25 nozzle",
     "Flashforge AD5X 0.25 nozzle",
     "FF-AD5X 0.25mm Stock (Calibracao)"
