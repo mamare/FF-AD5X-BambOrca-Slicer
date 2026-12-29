@@ -189,9 +189,12 @@ export const MATERIAL_PRESETS_025: Record<
 > = {
   PLA: {
     ...MATERIAL_PRESETS.PLA,
-    pressureAdvance: 0.085,
+    nozzleTemp: 220,
+    firstLayerNozzleTemp: 225,
+    flowRatio: 0.94,
+    pressureAdvance: 0.11,
     maxVolumetricSpeed: 6.5,
-    retractionLength: 0.7,
+    retractionLength: 0.5,
     retractionSpeed: 45,
   },
   'HS-PLA': {
@@ -267,7 +270,7 @@ export function createDefaultSlotsForNozzle(nozzleSize: NozzleSize): IfsSlot[] {
       slotId: 1,
       toolIndex: 0,
       enabled: true,
-      name: 'PLA 0.25mm (Calibração)',
+      name: 'PLA 0.25mm (Calibrado)',
       colorHex: '#00b36b',
       ...MATERIAL_PRESETS_025.PLA,
     },

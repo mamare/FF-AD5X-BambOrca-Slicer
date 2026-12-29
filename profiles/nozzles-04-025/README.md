@@ -37,18 +37,19 @@ Branch dedicada (`feat/nozzles-04-025`) a partir do **FF-AD5X BambOrca Slicer** 
 - [ ] Trocar o canal IFS de `ABS+` para **`AD5X 0.25mm PLA Stock (Baseline)`** (não fatiar PLA com perfil de ABS+!)
 - [ ] Confirmar PLA puro (sem fibra, madeira, mármore ou glitter)
 
-## Baseline Segura — Bico 0.25 mm + PLA (1º)
+## Perfil Calibrado — Bico 0.25 mm + PLA (1º — Concluído ✅)
 
 | Parâmetro | PLA (0.25 mm) | Observação |
 | --- | --- | --- |
+| Z-offset | `0.090 mm` (tela AD5X) + `-0.02 mm` (Orca) | Validado em brim selado e 1ª camada uniforme |
 | Altura de camada / 1ª camada | `0.12 mm` / `0.15 mm` | Faixa segura: `0.08–0.16 mm` |
 | Largura de linha (padrão / ext.) | `0.25 mm` / `0.25 mm` | 1ª camada / interna / infill: `0.30 mm` |
-| Temperatura do bico | `215 °C` (`220 °C` 1ª camada) | Para HS-PLA pode subir +5 °C |
+| Temperatura do bico | `220 °C` (`225 °C` 1ª camada) | Validado na torre `225 → 205 °C` (delamina em `210 °C`) |
 | Mesa (PEI Texturizada) | `55 °C` | Boa aderência sem empenar |
-| Flow Ratio | `0.98` | Ponto de partida antes do Pass 1 & 2 |
-| Max Volumetric Speed (MVS) | `6.5 mm³/s` | HS-PLA costuma aceitar até `8.0 mm³/s` |
-| Pressure Advance (PA) | `0.085` | Muito maior que 0.40 mm pela restrição do furo |
-| Retração | `0.7 mm @ 45 mm/s` | Z-hop `0.3 mm` (`Auto Lift`) |
+| Flow Ratio | `0.94` | Calibrado em Pass 1 (`-5`) e Pass 2 (`-4`) |
+| Max Volumetric Speed (MVS) | `6.5 mm³/s` | Testado sem falhas até `7.27 mm³/s` (~90% de margem) |
+| Pressure Advance (PA) | `0.11` | Vencedor no PA Pattern (`0.04 → 0.16`, passo `0.01`) |
+| Retração | `0.5 mm @ 45 mm/s` | Faixa `0.2–0.7 mm` limpa; Z-hop `0.3 mm` (`Auto Lift`) |
 | Ventoinha (Fan) | `0%` (1ª camada) → `100%` | Resfriamento máximo a partir da camada 2 |
 | Velocidades / Aceleração | 1ª camada `25 mm/s` • Ext. `60 mm/s` • Int. `120 mm/s` | `6000` normal / `3000` externa |
 

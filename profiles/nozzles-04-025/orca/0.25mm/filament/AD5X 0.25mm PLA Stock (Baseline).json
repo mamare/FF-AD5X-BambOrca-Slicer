@@ -33,7 +33,7 @@
   "overhang_fan_speed": ["100"],
   "slow_down_layer_time": ["6"],
   "slow_down_min_speed": ["20"],
-  "filament_retraction_length": ["0.7"],
+  "filament_retraction_length": ["0.5"],
   "filament_retraction_speed": ["45"],
   "filament_deretraction_speed": ["45"],
   "filament_z_hop": ["0.3"]
