@@ -682,6 +682,7 @@ G1 X100 Y100 E0.60 F15000
     expect(filament0.close_fan_the_first_x_layers).toEqual(['1']);
     expect(filament0.nozzle_temperature).toEqual(['220']);
     expect(filament0.nozzle_temperature_initial_layer).toEqual(['225']);
+    expect(filament0.textured_plate_temp).toEqual(['60']);
     expect(filament0.filament_flow_ratio).toEqual(['0.94']);
     expect(filament0.pressure_advance).toEqual(['0.11']);
     expect(machine.retraction_length).toEqual(['0.5']);
@@ -717,7 +718,8 @@ G1 X100 Y100 E0.60 F15000
     expect(plaFilament.compatible_printers).toContain('Flashforge AD5X 0.25 nozzle WiFi');
     expect(plaFilament.nozzle_temperature).toEqual(['220']);
     expect(plaFilament.nozzle_temperature_initial_layer).toEqual(['225']);
-    expect(plaFilament.textured_plate_temp).toEqual(['55']);
+    expect(plaFilament.textured_plate_temp).toEqual(['60']);
+    expect(plaFilament.textured_plate_temp_initial_layer).toEqual(['65']);
     expect(plaFilament.filament_flow_ratio).toEqual(['0.94']);
     expect(plaFilament.filament_max_volumetric_speed).toEqual(['6.5']);
     expect(plaFilament.pressure_advance).toEqual(['0.11']);
@@ -748,6 +750,8 @@ G1 X100 Y100 E0.60 F15000
     expect(log.steps.retraction).toBe('done');
     expect(log.nozzles['0.25'].materials.PLA.status).toBe('calibrated');
     expect(log.nozzles['0.25'].materials.PLA.calibrated.nozzleTempC).toBe(220);
+    expect(log.nozzles['0.25'].materials.PLA.calibrated.bedTempC).toBe(60);
+    expect(log.nozzles['0.25'].materials.PLA.calibrated.firstLayerBedTempC).toBe(65);
     expect(log.nozzles['0.25'].materials.PLA.calibrated.flowRatioFinal).toBe(0.94);
     expect(log.nozzles['0.25'].materials.PLA.calibrated.pressureAdvance).toBe(0.11);
     expect(log.nozzles['0.25'].materials.PLA.calibrated.maxVolumetricSpeedMeasuredMm3s).toBe(7.27);

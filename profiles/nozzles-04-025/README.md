@@ -45,7 +45,7 @@ Branch dedicada (`feat/nozzles-04-025`) a partir do **FF-AD5X BambOrca Slicer** 
 | Altura de camada / 1ª camada | `0.12 mm` / `0.15 mm` | Faixa segura: `0.08–0.16 mm` |
 | Largura de linha (padrão / ext.) | `0.25 mm` / `0.25 mm` | 1ª camada / interna / infill: `0.30 mm` |
 | Temperatura do bico | `220 °C` (`225 °C` 1ª camada) | Validado na torre `225 → 205 °C` (delamina em `210 °C`) |
-| Mesa (PEI Texturizada) | `55 °C` | Boa aderência sem empenar |
+| Mesa (PEI Texturizada) | `60 °C` (`65 °C` 1ª camada) | Aderência firme na PEI sem pé de elefante |
 | Flow Ratio | `0.94` | Calibrado em Pass 1 (`-5`) e Pass 2 (`-4`) |
 | Max Volumetric Speed (MVS) | `6.5 mm³/s` | Testado sem falhas até `7.27 mm³/s` (~90% de margem) |
 | Pressure Advance (PA) | `0.11` | Vencedor no PA Pattern (`0.04 → 0.16`, passo `0.01`) |

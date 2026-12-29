@@ -191,6 +191,7 @@ export const MATERIAL_PRESETS_025: Record<
     ...MATERIAL_PRESETS.PLA,
     nozzleTemp: 220,
     firstLayerNozzleTemp: 225,
+    bedTemp: 60,
     flowRatio: 0.94,
     pressureAdvance: 0.11,
     maxVolumetricSpeed: 6.5,
