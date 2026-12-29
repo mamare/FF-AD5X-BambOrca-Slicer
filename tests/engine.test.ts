@@ -716,7 +716,7 @@ G1 X100 Y100 E0.60 F15000
     expect(plaFilament.textured_plate_temp).toEqual(['55']);
     expect(plaFilament.filament_flow_ratio).toEqual(['0.94']);
     expect(plaFilament.filament_max_volumetric_speed).toEqual(['6.5']);
-    expect(plaFilament.pressure_advance).toEqual(['0.085']);
+    expect(plaFilament.pressure_advance).toEqual(['0.11']);
 
     const plaProcess = JSON.parse(
       fs.readFileSync(
@@ -738,8 +738,11 @@ G1 X100 Y100 E0.60 F15000
     expect(log.steps.printer_autocalib).toBe('done');
     expect(log.steps.temp_tower).toBe('done');
     expect(log.steps.flow_pass2).toBe('done');
+    expect(log.steps.pressure_advance).toBe('done');
     expect(log.nozzles['0.25'].materials.PLA.calibrated.nozzleTempC).toBe(220);
     expect(log.nozzles['0.25'].materials.PLA.calibrated.flowRatioFinal).toBe(0.94);
+    expect(log.nozzles['0.25'].materials.PLA.calibrated.pressureAdvance).toBe(0.11);
+    expect(log.nozzles['0.25'].materials.PLA.calibrated.zOffsetDeltaMm).toBe(-0.02);
     expect(log.firmware).toBe('stock');
     expect(log.buildPlate).toBe('textured_pei');
   });

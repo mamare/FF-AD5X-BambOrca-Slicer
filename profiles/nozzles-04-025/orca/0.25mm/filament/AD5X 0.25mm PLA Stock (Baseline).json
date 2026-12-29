@@ -25,7 +25,7 @@
   "cool_plate_temp_initial_layer": ["45"],
   "filament_flow_ratio": ["0.94"],
   "enable_pressure_advance": ["1"],
-  "pressure_advance": ["0.085"],
+  "pressure_advance": ["0.11"],
   "filament_max_volumetric_speed": ["6.5"],
   "close_fan_the_first_x_layers": ["1"],
   "fan_min_speed": ["100"],
